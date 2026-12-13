@@ -383,15 +383,21 @@ prompt_protocol_matrix() {
   # 若待部署列表中包含任何普通 TLS 传输（xhttp / ws / grpc），询问是否绑定独立 CDN 子域名
   if nodes_has_tls_transport; then
     printf '\n%s\n' "  提示：检测到你启用了标准 TLS 传输节点（XHTTP/WS/gRPC）。若打算套 Cloudflare CDN（小黄云）做 IP 被墙兜底，"
-    printf '%s\n' "       建议配一个独立子域名（如 cdn.${DOMAIN#*.}），避免与主域名直连 REALITY 冲突；直接回车则复用主域名。"
+    printf '%s\n' "       建议配一个独立子域名（如 cdn.${DOMAIN#*.}），避免与主域名直连 REALITY 冲突；直接回车沿用当前值，输入 none 可清空并复用主域名。"
     local cdn_in=''
-    prompt_input cdn_in "  请输入可选 CDN 子域名 [回车 = ${CDN_DOMAIN:-复用主域名}]："
-    if [[ -n $cdn_in ]]; then
+    prompt_input cdn_in "  请输入可选 CDN 子域名 [回车 = ${CDN_DOMAIN:-复用主域名}，none = 清空]："
+    if [[ ${cdn_in,,} == none || $cdn_in == - ]]; then
+      CDN_DOMAIN=''
+    elif [[ -n $cdn_in ]]; then
       while ! check_domain "$cdn_in"; do
-        prompt_input cdn_in "  请重新输入有效的 CDN 子域名（直接回车复用主域名）："
-        [[ -z $cdn_in ]] && break
+        prompt_input cdn_in "  请重新输入有效的 CDN 子域名（直接回车复用主域名，none 清空）："
+        if [[ -z $cdn_in || ${cdn_in,,} == none || $cdn_in == - ]]; then
+          [[ ${cdn_in,,} == none || $cdn_in == - ]] && CDN_DOMAIN=''
+          cdn_in=''
+          break
+        fi
       done
-      CDN_DOMAIN="${cdn_in,,}"
+      [[ -n $cdn_in ]] && CDN_DOMAIN="${cdn_in,,}"
     fi
   fi
 }

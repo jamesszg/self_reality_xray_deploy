@@ -168,7 +168,14 @@ public_dns_records() { # public_dns_records <域名> <A|AAAA>
 cert_chain_der_bytes() { # cert_chain_der_bytes [cert_file]
   local file="${1:-$CERT_FULLCHAIN}"
   [[ -s $file ]] || { echo 0; return 0; }
-  awk '/-----BEGIN CERTIFICATE-----/{in_c=1; next} /-----END CERTIFICATE-----/{in_c=0; next} in_c{gsub(/[[:space:]]/, ""); b64+=length($0)} END{printf "%d\n", int(b64 * 3 / 4)}' "$file"
+  awk '/-----BEGIN CERTIFICATE-----/{in_c=1; next} /-----END CERTIFICATE-----/{in_c=0; next} in_c{gsub(/[ \t\r\n]/, ""); b64+=length($0)} END{printf "%d\n", int(b64 * 3 / 4)}' "$file"
+}
+
+# 实时探测远端 SNI 证书链的二进制 DER 总字节数（用于外部大站 ML-DSA-65 的 >=3500B 保护）
+remote_cert_chain_der_bytes() { # remote_cert_chain_der_bytes <sni> [port=443]
+  local host=$1 port="${2:-443}"
+  { timeout 10 openssl s_client -showcerts -connect "${host}:${port}" -servername "$host" </dev/null 2>/dev/null || true; } \
+    | awk '/-----BEGIN CERTIFICATE-----/{in_c=1; next} /-----END CERTIFICATE-----/{in_c=0; next} in_c{gsub(/[ \t\r\n]/, ""); b64+=length($0)} END{printf "%d\n", int(b64 * 3 / 4)}'
 }
 
 # 已安装证书的到期时间，例如 'Feb 23 17:45:54 2027 GMT'。

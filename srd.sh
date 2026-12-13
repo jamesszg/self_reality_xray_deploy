@@ -84,6 +84,7 @@ _commit_nodes_change() {
   apply_proxy_stack
   save_settings
   apply_hy2_service
+  ensure_firewall
   generate_all_client_exports
 }
 
@@ -265,7 +266,18 @@ cmd_export() {
       ;;
     clash | mihomo) cat "$out_dir/clash-mihomo.yaml" ;;
     singbox | sing-box) cat "$out_dir/sing-box.json" ;;
-    *) die "未知导出格式：$fmt（可选：all / uri / b64 / xray / xhttp / clash / singbox）" ;;
+    n[0-9]*)
+      local nf
+      nf="$(ls "$out_dir"/xray-client-"${fmt}"-*.json 2>/dev/null | head -n 1 || true)"
+      if [[ -n $nf && -f $nf ]]; then
+        cat "$nf"
+      elif [[ $fmt == n1 && -f $out_dir/xray-client.json ]]; then
+        cat "$out_dir/xray-client.json"
+      else
+        die "未找到节点 ${fmt} 对应的 Xray 客户端配置"
+      fi
+      ;;
+    *) die "未知导出格式：$fmt（可选：all / uri / b64 / xray / xhttp / clash / singbox / <节点ID如 n2>）" ;;
   esac
 }
 

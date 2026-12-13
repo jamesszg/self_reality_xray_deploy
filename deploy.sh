@@ -161,10 +161,11 @@ issue_cert() {
     need_install=1
   else
     log "正在向 $ACME_CA 申请 ${DOMAIN}${CDN_DOMAIN:+ + $CDN_DOMAIN} 的 ECC 证书（${CERT_KEYLENGTH}，HTTP-01 验证）"
+    local issue_rc=0
     run_logged "$LOG_DIR/acme-issue.log" "$acme" --home "$ACME_HOME" --issue --server "$ACME_CA" \
-      "${domain_args[@]}" --keylength "$CERT_KEYLENGTH" --webroot "$WEBROOT" --force || true
-    if [[ ! -s $stored ]] || ! openssl x509 -checkend 0 -noout -in "$stored" >/dev/null 2>&1; then
-      die "证书签发失败。常见原因：域名未解析到本机、TCP 80 无法从公网访问、或触发了 CA 频率限制。详见 $LOG_DIR/acme-issue.log"
+      "${domain_args[@]}" --keylength "$CERT_KEYLENGTH" --webroot "$WEBROOT" --force || issue_rc=$?
+    if (( issue_rc != 0 )) || [[ ! -s $stored ]] || ! openssl x509 -checkend 0 -noout -in "$stored" >/dev/null 2>&1; then
+      die "证书签发失败（退出码 ${issue_rc}）。常见原因：域名（含可选 CDN 子域名）未解析到本机、TCP 80 无法从公网访问、或触发了 CA 频率限制。详见 $LOG_DIR/acme-issue.log"
     fi
     need_install=1
   fi
@@ -213,23 +214,6 @@ install_cli_links() {
   ln -sfn "$HERE/srd.sh" "$CLI_BIN"
   ln -sfn "$HERE/srd.sh" "$CLI_ALIAS_BIN"
   ok "已安装全局日常运维命令：$CLI_BIN（别名 $CLI_ALIAS_BIN）"
-}
-
-ensure_firewall() {
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
-    ufw allow 80/tcp >/dev/null
-    ufw allow "$XRAY_PORT/tcp" >/dev/null
-    if (( ENABLE_HY2 )); then
-      ufw allow "$HY2_PORT/udp" >/dev/null
-      ok "ufw：已放行 TCP 80/$XRAY_PORT 与 UDP $HY2_PORT"
-    else
-      ok "ufw：已放行 TCP 80 和 $XRAY_PORT"
-    fi
-  elif [[ -n "$(nft list ruleset 2>/dev/null)" || -n "$(iptables -S 2>/dev/null | grep -v '^-P')" ]]; then
-    warn "检测到 nftables/iptables 规则；请自行确保放行 TCP 80/$XRAY_PORT${ENABLE_HY2:+ 与 UDP $HY2_PORT}。"
-  else
-    ok "本机未启用防火墙（若使用 GCP/AWS 等云商，请在云端安全组放行 TCP 80/$XRAY_PORT${ENABLE_HY2:+ 与 UDP $HY2_PORT}）。"
-  fi
 }
 
 main() {

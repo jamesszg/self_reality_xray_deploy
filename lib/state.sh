@@ -267,6 +267,8 @@ snapshot_before_change() { # snapshot_before_change [label]
     fi
     LAST_SNAPSHOT_DIR="$snap"
     log "变更前已备份当前配置快照 → $snap"
+    # 自动轮转历史快照，仅保留最近 20 份，避免长期运维堆积
+    ls -1dt "$BACKUP_DIR"/snapshot-* 2>/dev/null | tail -n +21 | xargs -r rm -rf || true
   fi
 }
 
@@ -289,7 +291,8 @@ rollback_from_snapshot() { # rollback_from_snapshot <snap_dir>
     "$SETTINGS_FILE" \
     "$USERS_FILE" \
     "$NODES_FILE" \
-    "$REALITIES_FILE"; do
+    "$REALITIES_FILE" \
+    "$PQ_KEYS_FILE"; do
     rel="${p#/}"
     if [[ -e "$snap/fs/$rel" ]]; then
       install -d -m 755 "$(dirname "$p")"
@@ -328,4 +331,29 @@ resolve_outbound_domain_strategy() {
       fi
       ;;
   esac
+}
+
+# 同步本机 ufw 防火墙规则（deploy 与 srd 热增删节点共用）
+ensure_firewall() {
+  local want_hy2=0
+  if declare -F nodes_has_hy2 >/dev/null 2>&1 && nodes_has_hy2; then
+    want_hy2=1
+  elif [[ ${ENABLE_HY2:-0} == 1 ]]; then
+    want_hy2=1
+  fi
+
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
+    ufw allow 80/tcp >/dev/null
+    ufw allow "$XRAY_PORT/tcp" >/dev/null
+    if (( want_hy2 )); then
+      ufw allow "$HY2_PORT/udp" >/dev/null
+      ok "ufw：已放行 TCP 80/$XRAY_PORT 与 UDP $HY2_PORT"
+    else
+      ok "ufw：已放行 TCP 80 和 $XRAY_PORT"
+    fi
+  elif [[ -n "$(nft list ruleset 2>/dev/null || true)" || -n "$(iptables -S 2>/dev/null | grep -v '^-P' || true)" ]]; then
+    warn "检测到 nftables/iptables 规则；请自行确保放行 TCP 80/$XRAY_PORT$( (( want_hy2 )) && echo " 与 UDP $HY2_PORT" )。"
+  else
+    ok "本机未启用防火墙（若使用 GCP/AWS 等云商，请在云端安全组放行 TCP 80/$XRAY_PORT$( (( want_hy2 )) && echo " 与 UDP $HY2_PORT" )）。"
+  fi
 }

@@ -421,6 +421,9 @@ EOF
       case $tr in
         xhttp)
           cat <<EOF
+    alpn:
+      - h2
+      - http/1.1
     xhttp-opts:
       path: "${path}"
       mode: auto
@@ -429,6 +432,8 @@ EOF
           ;;
         ws)
           cat <<EOF
+    alpn:
+      - http/1.1
     ws-opts:
       path: "${path}"
       headers:
@@ -438,6 +443,8 @@ EOF
           ;;
         grpc)
           cat <<EOF
+    alpn:
+      - h2
     grpc-opts:
       grpc-service-name: "${path}"
 

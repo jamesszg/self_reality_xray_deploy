@@ -36,7 +36,7 @@ for tmpl in "$ROOT"/templates/*; do
     exit 1
   fi
 done
-[[ -f $ROOT/site/index.html && -f $ROOT/templates/xray-server.json ]] || { echo 'bundle is incomplete' >&2; exit 1; }
+[[ -f $ROOT/site/index.html && -f $ROOT/site/tool/index.html && -f $ROOT/templates/xray.service && -f $ROOT/templates/hysteria-server.service && -f $ROOT/templates/cert-reload.sh ]] || { echo 'bundle is incomplete' >&2; exit 1; }
 
 tar -C "$ROOT" \
   --exclude=./local --exclude=./dist --exclude=./packaging --exclude=./build.sh --exclude=./.git \

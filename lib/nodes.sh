@@ -403,6 +403,14 @@ materialize_nodes_state() {
         keyset="$(generate_reality_keyset)"
         IFS=$'\t' read -r priv pub sid <<<"$keyset"
       fi
+      if [[ $feature == *mldsa65* ]]; then
+        local r_der
+        r_der="$(remote_cert_chain_der_bytes "$sni" 443)"
+        if (( r_der > 0 && r_der < 3500 )); then
+          warn "节点 $id：外部大站 $sni 证书链约 ${r_der}B（< 3500B），Xray ML-DSA-65 会静默失败，已自动切换为 vlessenc (ML-KEM-768)。"
+          feature="${feature//mldsa65/vlessenc}"
+        fi
+      fi
     else
       # 普通 TLS 传输（xhttp / ws / grpc）
       sni="${CDN_DOMAIN:-$DOMAIN}"

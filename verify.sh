@@ -162,6 +162,16 @@ check_site() {
     pass "非 nginx 默认欢迎页"
   fi
 
+  if nodes_has_hy2; then
+    local hy_mcode
+    hy_mcode="$(curl -s -o /dev/null --max-time 15 "http://127.0.0.1:${NGINX_INTERNAL_HTTP_PORT}/" -w '%{http_code}' 2>/dev/null || true)"
+    if [[ $hy_mcode == 200 || $hy_mcode == 301 || $hy_mcode == 302 ]]; then
+      pass "Hysteria2 内部伪装反代端点 127.0.0.1:${NGINX_INTERNAL_HTTP_PORT} 响应正常（HTTP $hy_mcode）"
+    else
+      fail "Hysteria2 内部伪装反代端点 127.0.0.1:${NGINX_INTERNAL_HTTP_PORT} 响应异常（HTTP ${hy_mcode:-无}）"
+    fi
+  fi
+
   if (( ENABLE_SUB )) && [[ -n ${SUB_TOKEN:-} && -f $SUB_WEB_DIR/sub.txt ]]; then
     local sub_code
     sub_code="$(curl -s -o /dev/null --max-time 10 --resolve "$TLS_HOST:$XRAY_PORT:127.0.0.1" \
@@ -307,8 +317,48 @@ _run_xray_e2e_cfg() { # _run_xray_e2e_cfg <标签> <配置文件> <socks端口>
   fi
 }
 
+_run_hy2_e2e() { # _run_hy2_e2e <u_name> <u_pass>
+  local u_name=$1 u_pass=$2
+  [[ -x $HY2_BIN ]] || { fail "[Hysteria2] 未找到 $HY2_BIN，无法执行端到端测试"; return 0; }
+  [[ -n $u_pass ]] || { fail "[Hysteria2] 默认用户缺少密码，无法执行端到端测试"; return 0; }
+
+  local hy2_srv='127.0.0.1'
+  if [[ $XRAY_LISTEN != 0.0.0.0 && $XRAY_LISTEN != :: ]]; then
+    hy2_srv="$XRAY_LISTEN"
+  fi
+  local hy2_host="$hy2_srv"
+  [[ $hy2_host == *:* && $hy2_host != \[*\] ]] && hy2_host="[$hy2_host]"
+
+  local socks cfg pid='' code='' exit_ip=''
+  socks="$(free_port_from 18080)"
+  cfg="$WORK_DIR/e2e-hy2.yaml"
+  cat >"$cfg" <<EOF
+server: ${hy2_host}:${HY2_PORT}
+auth: "${u_name}:${u_pass}"
+tls:
+  sni: ${DOMAIN}
+socks5:
+  listen: 127.0.0.1:${socks}
+EOF
+  "$HY2_BIN" client -c "$cfg" >"$WORK_DIR/hy2-client.log" 2>&1 &
+  pid=$!
+  if wait_for_listener "$socks" 75; then
+    code="$(curl -s --max-time 25 -x "socks5h://127.0.0.1:$socks" -o "$WORK_DIR/trace.txt" -w '%{http_code}' \
+      https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+  fi
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  exit_ip="$(awk -F= '/^ip=/ { print $2; exit }' "$WORK_DIR/trace.txt" 2>/dev/null || true)"
+  if [[ $code == 200 && -n $exit_ip ]]; then
+    pass "[Hysteria2 UDP:${HY2_PORT}] 端到端代理实测成功（QUIC+TLS+鉴权均通过，出口 IP $exit_ip）"
+  else
+    fail "[Hysteria2 UDP:${HY2_PORT}] 端到端代理失败（HTTP “${code:-无}”，出口 IP “${exit_ip:-无}”）"
+    sed -n '1,12p' "$WORK_DIR/hy2-client.log" >&2 || true
+  fi
+}
+
 check_e2e() {
-  section "端到端代理实测（覆盖 nodes.json 中全部已启用 Xray 节点）"
+  section "端到端代理实测（覆盖 nodes.json 中全部已启用节点）"
   local address="${PUBLIC_IP:-127.0.0.1}" socks http
   if ! timeout 5 bash -c "exec 3<>/dev/tcp/$address/$XRAY_PORT" 2>/dev/null; then address=127.0.0.1; fi
 
@@ -321,7 +371,11 @@ check_e2e() {
 
   local id proto tr sec feat sni port path pbk sid srv eff_sid label cfg
   while IFS=$'\x1f' read -r id proto tr sec feat sni port path pbk sid; do
-    [[ -n $id && $proto != hysteria2 ]] || continue
+    [[ -n $id ]] || continue
+    if [[ $proto == hysteria2 ]]; then
+      _run_hy2_e2e "${_uname:-default}" "$u_pass"
+      continue
+    fi
     [[ -n $sni ]] || sni="${CDN_DOMAIN:-$DOMAIN}"
     if [[ $sec == reality-self ]]; then
       srv="$address"

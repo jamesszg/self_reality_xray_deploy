@@ -124,11 +124,11 @@ ensure_pq_keys_for_nodes() {
     out="$("$XRAY_BIN" vlessenc 2>&1)" || die "当前 Xray 版本不支持 xray vlessenc（需 Xray 25.8+）"
     vless_dec="$(awk '
       /ML-KEM-768/ { in_pq=1; next }
-      in_pq && /"decryption":/ { gsub(/^.*:[[:space:]]*"|"[[:space:],]*\r?$/, ""); print; exit }
+      in_pq && /"decryption":/ { sub(/\r$/, ""); gsub(/^[^:]*:[ \t]*"|"[ \t,]*$/, ""); print; exit }
     ' <<<"$out")"
     vless_enc="$(awk '
       /ML-KEM-768/ { in_pq=1; next }
-      in_pq && /"encryption":/ { gsub(/^.*:[[:space:]]*"|"[[:space:],]*\r?$/, ""); print; exit }
+      in_pq && /"encryption":/ { sub(/\r$/, ""); gsub(/^[^:]*:[ \t]*"|"[ \t,]*$/, ""); print; exit }
     ' <<<"$out")"
     [[ -n $vless_dec && -n $vless_enc ]] || die "无法解析 xray vlessenc 的 ML-KEM-768 输出"
     changed=1
@@ -357,8 +357,10 @@ apply_proxy_stack() {
   inbound_cnt="$(jq -r '.inbounds | length' "$xray_tmp")"
 
   if (( inbound_cnt > 0 )); then
-    run_logged "$LOG_DIR/xray-config-test.log" "$XRAY_BIN" run -test -c "$xray_tmp" \
-      || die "Xray 拒绝了生成的服务端配置（详见 $LOG_DIR/xray-config-test.log）"
+    if ! run_logged "$LOG_DIR/xray-config-test.log" "$XRAY_BIN" run -test -c "$xray_tmp"; then
+      rollback_from_snapshot "$LAST_SNAPSHOT_DIR" || true
+      die "Xray 拒绝了生成的服务端配置，已自动回滚（详见 $LOG_DIR/xray-config-test.log）"
+    fi
     if ! same_content "$xray_tmp" "$XRAY_CONF_DIR/config.json"; then
       xray_changed=1
     fi

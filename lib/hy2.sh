@@ -62,17 +62,35 @@ install_cert_reload_hook() {
 }
 
 download_hy2() { # download_hy2 <tag，可为空表示 latest>
-  local tag=$1 arch url
+  local tag=$1 arch url api_url asset expected=''
   arch="$(detect_hy2_arch)"
+  asset="hysteria-linux-${arch}"
   if [[ -n $tag ]]; then
     local enc_tag="${tag//\//%2F}"
-    url="https://github.com/apernet/hysteria/releases/download/${enc_tag}/hysteria-linux-${arch}"
+    url="https://github.com/apernet/hysteria/releases/download/${enc_tag}/${asset}"
+    api_url="https://api.github.com/repos/apernet/hysteria/releases/tags/${enc_tag}"
   else
-    url="https://github.com/apernet/hysteria/releases/latest/download/hysteria-linux-${arch}"
+    url="https://github.com/apernet/hysteria/releases/latest/download/${asset}"
+    api_url="https://api.github.com/repos/apernet/hysteria/releases/latest"
   fi
-  log "下载 Hysteria2（hysteria-linux-${arch}${tag:+ $tag}）"
+  log "下载 Hysteria2（${asset}${tag:+ $tag}）"
   curl -sSfL --connect-timeout 15 --max-time 600 --retry 3 --retry-delay 3 -o "$WORK_DIR/hysteria" "$url" \
     || die "下载 Hysteria2 失败：$url"
+
+  # 尝试从 GitHub Releases API 获取官方资产 SHA-256 摘要做完整性校验
+  if command -v jq >/dev/null 2>&1; then
+    expected="$(curl -fsSL --connect-timeout 8 --max-time 20 -H 'Accept: application/vnd.github+json' "$api_url" 2>/dev/null \
+      | jq -r --arg name "$asset" '.assets[]? | select(.name == $name) | (.digest // empty)' 2>/dev/null \
+      | sed 's/^sha256://' | tr -d ' \r\n' || true)"
+  fi
+  if [[ $expected =~ ^[0-9a-fA-F]{64}$ ]]; then
+    printf '%s  %s\n' "$expected" "$WORK_DIR/hysteria" | sha256sum -c --strict - >/dev/null \
+      || die "${asset} 的 SHA-256 校验不一致"
+    ok "Hysteria2 二进制 SHA-256 完整性校验通过"
+  else
+    warn "未能从 GitHub API 获取 ${asset} 的 SHA-256 摘要，跳过摘要校验并改为运行时自检。"
+  fi
+
   chmod 755 "$WORK_DIR/hysteria"
   "$WORK_DIR/hysteria" version >/dev/null 2>&1 || die "下载的 hysteria 二进制无法在本系统运行"
   atomic_install 755 root:root "$WORK_DIR/hysteria" "$HY2_BIN"
@@ -158,11 +176,14 @@ acl:
   inline:
     - reject(127.0.0.0/8)
     - reject(10.0.0.0/8)
+    - reject(100.64.0.0/10)
     - reject(172.16.0.0/12)
     - reject(192.168.0.0/16)
     - reject(169.254.0.0/16)
     - reject(::1/128)
     - reject(fc00::/7)
+    - reject(fe80::/10)
+    - reject(::ffff:0:0/96)
 EOF
   } >"$dest"
 }

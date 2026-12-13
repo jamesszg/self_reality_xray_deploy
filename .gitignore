@@ -11,7 +11,9 @@ xray-client*.json
 clash-*.yaml
 sing-box*.json
 users.json
+nodes.json
 realities.json
+pq-keys.json
 links.txt
 links.b64
 
