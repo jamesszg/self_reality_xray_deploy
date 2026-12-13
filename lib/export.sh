@@ -206,7 +206,7 @@ build_node_uri() {
 
       if [[ $security == reality-self || $security == reality-steal ]]; then
         query+="&security=reality&sni=${sni}&fp=${XRAY_FINGERPRINT}&pbk=${pbk}&sid=${sid}&spx=%2F"
-        [[ $feature == *mldsa65* && -n $mldsa_verify ]] && query+="&pqv=${mldsa_verify}"
+        if [[ $feature == *mldsa65* && -n $mldsa_verify ]]; then query+="&pqv=${mldsa_verify}"; fi
       else
         local alpn='h2%2Chttp%2F1.1'
         [[ $transport == ws ]] && alpn='http%2F1.1'
@@ -738,7 +738,7 @@ generate_user_exports() { # generate_user_exports <user_name> <ip_addr>
           render_xray_node_client_json "$x_file" "$primary_addr" "$proto" "$tr" "$sec" "$feat" "$sni" "$path" \
             "$CLIENT_AUTH_FIELD" "$pbk" "$eff_sid" "$u_uuid" "$u_pass" "$pq_enc" "$pq_verify" 10808 10809
           chmod 600 "$x_file"
-          [[ -z $first_xray_json ]] && first_xray_json="$x_file"
+          if [[ -z $first_xray_json ]]; then first_xray_json="$x_file"; fi
         fi
         continue
       fi
@@ -746,7 +746,7 @@ generate_user_exports() { # generate_user_exports <user_name> <ip_addr>
       # 标准 TLS 节点（vless / vmess / trojan × xhttp / ws / grpc）
       if [[ $proto == trojan && -z $u_pass ]]; then continue; fi
       u_dom="$(build_node_uri "$sni" "$proto" "$tr" tls "$feat" "$sni" "$path" "" "" "$u_name" "$u_uuid" "$u_pass" "$pq_enc" "$pq_verify" "$remark_base")"
-      [[ -z $primary_uri ]] && primary_uri="$u_dom" && primary_dom_uri="$u_dom"
+      if [[ -z $primary_uri ]]; then primary_uri="$u_dom"; primary_dom_uri="$u_dom"; fi
       printf '%s\n' "$u_dom" >>"$tmp_raw_uris"
       echo
       echo "# === [${id} · ${proto^^}+${tr^^}+TLS（支持直连/CDN）] Host: ${sni}${feat_label} ==="
@@ -757,7 +757,7 @@ generate_user_exports() { # generate_user_exports <user_name> <ip_addr>
         render_xray_node_client_json "$x_file" "$sni" "$proto" "$tr" tls "$feat" "$sni" "$path" \
           "$CLIENT_AUTH_FIELD" "" "" "$u_uuid" "$u_pass" "$pq_enc" "$pq_verify" 10808 10809
         chmod 600 "$x_file"
-        [[ -z $first_xray_json ]] && first_xray_json="$x_file"
+        if [[ -z $first_xray_json ]]; then first_xray_json="$x_file"; fi
       fi
     done < <(_iter_enabled_nodes_tsv)
   } >"$tmp_links"
@@ -803,7 +803,9 @@ publish_static_subscriptions() {
   # default 用户挂在根路径 /<SUB_TOKEN>/
   install -m 644 "$EXPORT_DIR/links.b64" "$SUB_WEB_DIR/sub.txt"
   install -m 644 "$EXPORT_DIR/clash-mihomo.yaml" "$SUB_WEB_DIR/clash.yaml"
-  [[ -f $EXPORT_DIR/sing-box.json ]] && install -m 644 "$EXPORT_DIR/sing-box.json" "$SUB_WEB_DIR/sing-box.json"
+  if [[ -f $EXPORT_DIR/sing-box.json ]]; then
+    install -m 644 "$EXPORT_DIR/sing-box.json" "$SUB_WEB_DIR/sing-box.json"
+  fi
 
   # 其余多用户挂在 /<SUB_TOKEN>/<username>/
   if [[ -s $USERS_FILE ]] && command -v jq >/dev/null 2>&1; then
@@ -815,7 +817,9 @@ publish_static_subscriptions() {
         install -d -m 755 "$SUB_WEB_DIR/$uname"
         install -m 644 "$udir/links.b64" "$SUB_WEB_DIR/$uname/sub.txt"
         install -m 644 "$udir/clash-mihomo.yaml" "$SUB_WEB_DIR/$uname/clash.yaml"
-        [[ -f $udir/sing-box.json ]] && install -m 644 "$udir/sing-box.json" "$SUB_WEB_DIR/$uname/sing-box.json"
+        if [[ -f $udir/sing-box.json ]]; then
+          install -m 644 "$udir/sing-box.json" "$SUB_WEB_DIR/$uname/sing-box.json"
+        fi
       fi
     done < <(jq -r '.users[].name' "$USERS_FILE" 2>/dev/null || true)
   fi

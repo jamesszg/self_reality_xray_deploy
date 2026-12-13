@@ -95,7 +95,8 @@ allocate_node_port() { # allocate_node_port <security>
 # 校验 <proto> <transport> <security> <feature> [sni] 是否受 Xray/Hysteria2 及单 443 架构支持。
 # 不支持时向 stderr 输出清晰的中文原因并返回 1；支持返回 0。
 validate_node_combo() { # validate_node_combo <proto> <transport> <security> <feature> [sni]
-  local proto="${1,,}" transport="${2,,}" security="${3,,}" feature="${4,,}" sni="${5,,}"
+  local proto="${1:-}" transport="${2:-}" security="${3:-}" feature="${4:-}" sni="${5:-}"
+  proto="${proto,,}" transport="${transport,,}" security="${security,,}" feature="${feature,,}" sni="${sni,,}"
 
   case $proto in
     vless | vmess | trojan | hysteria2) ;;
@@ -203,8 +204,9 @@ validate_node_combo() { # validate_node_combo <proto> <transport> <security> <fe
 
 # 向 nodes.json 追加一条待部署/已部署节点记录
 append_node_record() { # <proto> <transport> <security> <feature> [sni] [port=0] [path=""] [priv=""] [pub=""] [sid=""]
-  local proto="${1,,}" transport="${2,,}" security="${3,,}" feature="${4,,}"
-  local sni="${5,,}" port="${6:-0}" path="${7:-}" priv="${8:-}" pub="${9:-}" sid="${10:-}"
+  local proto="${1:-}" transport="${2:-}" security="${3:-}" feature="${4:-}"
+  local sni="${5:-}" port="${6:-0}" path="${7:-}" priv="${8:-}" pub="${9:-}" sid="${10:-}"
+  proto="${proto,,}" transport="${transport,,}" security="${security,,}" feature="${feature,,}" sni="${sni,,}"
 
   ensure_nodes_file
   local id tag target=''
@@ -395,7 +397,7 @@ materialize_nodes_state() {
       fi
     elif [[ $security == reality-steal ]]; then
       target="${sni}:443"
-      (( port == 0 )) && port="$(allocate_node_port reality-steal)"
+      if (( port == 0 )); then port="$(allocate_node_port reality-steal)"; fi
       if [[ ! $priv =~ ^[A-Za-z0-9_-]{43}$ || ! $pub =~ ^[A-Za-z0-9_-]{43}$ || -z $sid ]]; then
         local keyset
         keyset="$(generate_reality_keyset)"
@@ -404,7 +406,7 @@ materialize_nodes_state() {
     else
       # 普通 TLS 传输（xhttp / ws / grpc）
       sni="${CDN_DOMAIN:-$DOMAIN}"
-      (( port == 0 )) && port="$(allocate_node_port tls)"
+      if (( port == 0 )); then port="$(allocate_node_port tls)"; fi
     fi
 
     # 2. 补齐传输路径（xhttp / ws / grpc）
@@ -646,7 +648,10 @@ run_interactive_node_builder() {
       2) prompt_custom_combo_node || true ;;
       3)
         prompt_input del_id "请输入要删除的节点 ID（如 n1）或 SNI："
-        [[ -n $del_id ]] && remove_node_by_id "$del_id" && ok "已移除 $del_id"
+        if [[ -n $del_id ]]; then
+          remove_node_by_id "$del_id"
+          ok "已移除 $del_id"
+        fi
         ;;
       4)
         clear_all_nodes
