@@ -402,15 +402,15 @@ prompt_protocol_matrix() {
       if ask_yn "  · 启用 Trojan + WS + TLS（支持过 CDN，四端广泛兼容）？[y/N] " n; then ENABLE_TROJAN=1; else ENABLE_TROJAN=0; fi
 
       if (( ENABLE_REALITY_SELF )); then
-        printf '%s\n' "  · 后量子加密实验项（⚠️ 注意：开启后 Shadowrocket / 标准 Mihomo / 部分 sing-box 可能无法握手，仅推荐纯 Xray/v2rayN/v2rayNG 用户）："
+        printf '%s\n' "  · 后量子加密实验项（⚠️ 开启后 Shadowrocket / 标准 Mihomo / 部分 sing-box 暂不兼容，仅推荐纯 Xray/v2rayN/v2rayNG）："
         printf '%s\n' "      0) 关闭（默认，四端 100% 兼容）"
-        printf '%s\n' "      1) ML-DSA-65 后量子签名（REALITY mldsa65Seed/Verify）"
-        printf '%s\n' "      2) VLESS Encryption ML-KEM-768 协议层后量子加密（Xray 25.8+ 专属）"
+        printf '%s\n' "      1) VLESS Encryption (ML-KEM-768) 协议层后量子加密（推荐后量子尝鲜，兼容自偷 ECC 证书）"
+        printf '%s\n' "      2) ML-DSA-65 后量子签名（要求伪装证书链 >= 3500B；Let's Encrypt ECC 证书过短时会自动回退到 ML-KEM-768）"
         local pq_pick=''
         prompt_input pq_pick "    请选择后量子模式 [回车 = 0]："
         case "${pq_pick:-0}" in
-          1) PQ_MODE=mldsa65 ;;
-          2) PQ_MODE=vlessenc ;;
+          1) PQ_MODE=vlessenc ;;
+          2) PQ_MODE=mldsa65 ;;
           *) PQ_MODE=none ;;
         esac
       else

@@ -135,13 +135,17 @@ _emit_camouflage_locations() {
     up_origin="$(url_extract_origin "$SITE_PROXY_URL")"
     up_host="$(url_extract_host "$SITE_PROXY_URL")"
     cat <<EOF
-    # 反代真实站点伪装（500/502/503/504 时自动降级到本地静态工具页，绝不暴露 502）
+    # 反代真实站点伪装（剥离上游 HTTP/1.1 Upgrade/Alt-Svc 防止 HTTP/2 协议报错，500/502/503/504 自动降级到本地页）
     location / {
         proxy_pass ${up_origin};
+        proxy_http_version 1.1;
         proxy_ssl_server_name on;
         proxy_set_header Host ${up_host};
+        proxy_set_header Connection "";
         proxy_set_header Accept-Encoding "";
         proxy_set_header X-Forwarded-Proto https;
+        proxy_hide_header Upgrade;
+        proxy_hide_header Alt-Svc;
         proxy_hide_header Strict-Transport-Security;
         proxy_hide_header Content-Security-Policy;
         proxy_hide_header X-Frame-Options;

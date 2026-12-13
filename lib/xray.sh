@@ -101,6 +101,17 @@ ensure_pq_keys() {
   vless_dec="$(pq_key_field vless_decryption)"
   vless_enc="$(pq_key_field vless_encryption)"
 
+  if [[ $PQ_MODE == mldsa65 ]]; then
+    local der_bytes
+    der_bytes="$(cert_chain_der_bytes "$CERT_FULLCHAIN")"
+    if (( der_bytes > 0 && der_bytes < 3500 )); then
+      warn "检测到自偷证书链二进制大小约 ${der_bytes} 字节（< 3500 字节），Xray REALITY ML-DSA-65 会因证书过短而握手静默失败！"
+      warn "已自动将自偷后量子模式降级为 vlessenc（ML-KEM-768 协议层后量子加密，不限制证书长度）；如需恢复四端全兼容请运行：${CLI_NAME} proto pq none"
+      PQ_MODE=vlessenc
+      if declare -F save_settings >/dev/null 2>&1; then save_settings; fi
+    fi
+  fi
+
   if [[ $PQ_MODE == mldsa65 && ( -z $mldsa_seed || -z $mldsa_verify ) ]]; then
     local out
     out="$("$XRAY_BIN" mldsa65 2>&1)" || die "当前 Xray 版本不支持 xray mldsa65（需 Xray 25.8+）"

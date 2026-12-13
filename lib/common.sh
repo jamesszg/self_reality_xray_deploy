@@ -164,6 +164,13 @@ public_dns_records() { # public_dns_records <域名> <A|AAAA>
   printf '%s' "$out"
 }
 
+# 计算 fullchain PEM 中所有证书的二进制 DER 总字节数（用于校验是否满足 Xray ML-DSA-65 的 >=3500B 要求）
+cert_chain_der_bytes() { # cert_chain_der_bytes [cert_file]
+  local file="${1:-$CERT_FULLCHAIN}"
+  [[ -s $file ]] || { echo 0; return 0; }
+  awk '/-----BEGIN CERTIFICATE-----/{in_c=1; next} /-----END CERTIFICATE-----/{in_c=0; next} in_c{gsub(/[[:space:]]/, ""); b64+=length($0)} END{printf "%d\n", int(b64 * 3 / 4)}' "$file"
+}
+
 # 已安装证书的到期时间，例如 'Feb 23 17:45:54 2027 GMT'。
 cert_expiry() { openssl x509 -noout -enddate -in "$CERT_FULLCHAIN" 2>/dev/null | cut -d= -f2; }
 
