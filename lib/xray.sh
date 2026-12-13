@@ -90,10 +90,18 @@ generate_reality_keyset() {
   printf '%s\t%s\t%s\n' "$priv" "$pub" "$sid"
 }
 
-# 按需生成并复用后量子密钥（mldsa65 签名对 / ML-KEM-768 VLESS Encryption 对）
-ensure_pq_keys() {
-  [[ ${PQ_MODE:-none} != none ]] || return 0
+# 按需生成并复用后量子密钥（供 nodes.json 中任一启用了 mldsa65 / vlessenc 的节点使用）
+ensure_pq_keys_for_nodes() {
   ensure_state_dirs
+  local need_mldsa=0 need_vlessenc=0
+  if [[ -s ${NODES_FILE:-} ]] && command -v jq >/dev/null 2>&1; then
+    jq -e '.nodes[] | select(.enabled != false and ((.feature // "none") | test("mldsa65")))' "$NODES_FILE" >/dev/null 2>&1 && need_mldsa=1
+    jq -e '.nodes[] | select(.enabled != false and ((.feature // "none") | test("vlessenc")))' "$NODES_FILE" >/dev/null 2>&1 && need_vlessenc=1
+  else
+    [[ ${PQ_MODE:-none} == mldsa65 ]] && need_mldsa=1
+    [[ ${PQ_MODE:-none} == vlessenc ]] && need_vlessenc=1
+  fi
+  (( need_mldsa || need_vlessenc )) || return 0
 
   local mldsa_seed mldsa_verify vless_dec vless_enc changed=0
   mldsa_seed="$(pq_key_field mldsa65_seed)"
@@ -101,18 +109,7 @@ ensure_pq_keys() {
   vless_dec="$(pq_key_field vless_decryption)"
   vless_enc="$(pq_key_field vless_encryption)"
 
-  if [[ $PQ_MODE == mldsa65 ]]; then
-    local der_bytes
-    der_bytes="$(cert_chain_der_bytes "$CERT_FULLCHAIN")"
-    if (( der_bytes > 0 && der_bytes < 3500 )); then
-      warn "检测到自偷证书链二进制大小约 ${der_bytes} 字节（< 3500 字节），Xray REALITY ML-DSA-65 会因证书过短而握手静默失败！"
-      warn "已自动将自偷后量子模式降级为 vlessenc（ML-KEM-768 协议层后量子加密，不限制证书长度）；如需恢复四端全兼容请运行：${CLI_NAME} proto pq none"
-      PQ_MODE=vlessenc
-      if declare -F save_settings >/dev/null 2>&1; then save_settings; fi
-    fi
-  fi
-
-  if [[ $PQ_MODE == mldsa65 && ( -z $mldsa_seed || -z $mldsa_verify ) ]]; then
+  if (( need_mldsa )) && [[ -z $mldsa_seed || -z $mldsa_verify ]]; then
     local out
     out="$("$XRAY_BIN" mldsa65 2>&1)" || die "当前 Xray 版本不支持 xray mldsa65（需 Xray 25.8+）"
     mldsa_seed="$(awk -F': *' 'tolower($1)=="seed" { gsub(/[\r ]/, "", $2); print $2; exit }' <<<"$out")"
@@ -122,10 +119,9 @@ ensure_pq_keys() {
     ok "已生成 REALITY ML-DSA-65 后量子签名密钥对 → $PQ_KEYS_FILE"
   fi
 
-  if [[ $PQ_MODE == vlessenc && ( -z $vless_dec || -z $vless_enc ) ]]; then
+  if (( need_vlessenc )) && [[ -z $vless_dec || -z $vless_enc ]]; then
     local out
     out="$("$XRAY_BIN" vlessenc 2>&1)" || die "当前 Xray 版本不支持 xray vlessenc（需 Xray 25.8+）"
-    # 精确提取 ML-KEM-768, Post-Quantum 段的 decryption 与 encryption
     vless_dec="$(awk '
       /ML-KEM-768/ { in_pq=1; next }
       in_pq && /"decryption":/ { gsub(/^.*:[[:space:]]*"|"[[:space:],]*\r?$/, ""); print; exit }
@@ -153,6 +149,8 @@ ensure_pq_keys() {
     mv -f "$tmp" "$PQ_KEYS_FILE"
   fi
 }
+
+ensure_pq_keys() { ensure_pq_keys_for_nodes; }
 
 ensure_credentials() {
   local out fresh=0 changed=0
@@ -208,28 +206,16 @@ EOF
   ensure_pq_keys
 }
 
-# 使用 jq 声明式生成全协议 Xray 服务端配置：
-#   - reality-self  (127.0.0.1:$XRAY_SELF_PORT，可选 mldsa65 / vlessenc)
-#   - reality-steal (127.0.0.1:10444+，来自 realities.json)
-#   - xhttp-in      (127.0.0.1:$XRAY_XHTTP_PORT，VLESS + XHTTP)
-#   - ws-in         (127.0.0.1:$XRAY_WS_PORT，VLESS 或 VMess + WS)
-#   - trojan-ws-in  (127.0.0.1:$XRAY_TROJAN_PORT，Trojan + WS)
+# 使用 jq 按 nodes.json 声明式生成全部 Xray 协议入站（支持任意合法自定义搭配）
 build_xray_server_config() { # build_xray_server_config <输出文件>
   local dest=$1
-  local strategy nginx_target realities_json users_json mldsa_seed vless_dec
+  local strategy nodes_json users_json mldsa_seed vless_dec
 
   strategy="$(resolve_outbound_domain_strategy)"
-  case $NGINX_LISTEN in
-    0.0.0.0) nginx_target="127.0.0.1:$NGINX_PORT" ;;
-    ::) nginx_target="[::1]:$NGINX_PORT" ;;
-    *:*) nginx_target="[$NGINX_LISTEN]:$NGINX_PORT" ;;
-    *) nginx_target="$NGINX_LISTEN:$NGINX_PORT" ;;
-  esac
-
-  if [[ -s $REALITIES_FILE ]]; then
-    realities_json="$(cat "$REALITIES_FILE")"
+  if [[ -s ${NODES_FILE:-} ]]; then
+    nodes_json="$(cat "$NODES_FILE")"
   else
-    realities_json='{"version":2,"nodes":[]}'
+    nodes_json='{"version":4,"nodes":[]}'
   fi
 
   if [[ -s $USERS_FILE ]] && jq -e '.users | length > 0' "$USERS_FILE" >/dev/null 2>&1; then
@@ -238,192 +224,87 @@ build_xray_server_config() { # build_xray_server_config <输出文件>
     users_json="$(jq -n --arg u "$UUID" --arg s "$SHORT_ID" '{users:[{name:"default",uuid:$u,short_id:$s,password:""}]}')"
   fi
 
-  mldsa_seed=''
-  vless_dec='none'
-  if [[ ${PQ_MODE:-none} == mldsa65 ]]; then
-    mldsa_seed="$(pq_key_field mldsa65_seed)"
-  elif [[ ${PQ_MODE:-none} == vlessenc ]]; then
-    vless_dec="$(pq_key_field vless_decryption)"
-    [[ -n $vless_dec ]] || vless_dec='none'
-  fi
+  mldsa_seed="$(pq_key_field mldsa65_seed)"
+  vless_dec="$(pq_key_field vless_decryption)"
+  [[ -n $vless_dec ]] || vless_dec='none'
 
   jq -n \
-    --arg domain "$DOMAIN" \
-    --argjson enable_self "${ENABLE_REALITY_SELF:-1}" \
-    --argjson self_port "$XRAY_SELF_PORT" \
-    --arg nginx_target "$nginx_target" \
-    --arg priv "$PRIVATE_KEY" \
-    --arg sid "$SHORT_ID" \
     --arg mldsa_seed "$mldsa_seed" \
     --arg vless_dec "$vless_dec" \
-    --argjson enable_xhttp "${ENABLE_XHTTP:-0}" \
-    --argjson xhttp_port "$XRAY_XHTTP_PORT" \
-    --arg xhttp_path "${XHTTP_PATH:-}" \
-    --arg ws_mode "${WS_MODE:-none}" \
-    --argjson ws_port "$XRAY_WS_PORT" \
-    --arg ws_path "${WS_PATH:-}" \
-    --argjson enable_trojan "${ENABLE_TROJAN:-0}" \
-    --argjson trojan_port "$XRAY_TROJAN_PORT" \
-    --arg trojan_path "${TROJAN_PATH:-}" \
     --argjson max_time_diff "$MAX_TIME_DIFF" \
     --argjson block_bt "$BLOCK_BITTORRENT" \
     --arg strategy "$strategy" \
-    --argjson realities "$realities_json" \
+    --argjson nodes_obj "$nodes_json" \
     --argjson users_obj "$users_json" '
     ($users_obj.users | map({ id: .uuid, flow: "xtls-rprx-vision", email: .name })) as $vision_clients |
     ($users_obj.users | map({ id: .uuid, email: .name })) as $plain_vless_clients |
     ($users_obj.users | map({ id: .uuid, alterId: 0, email: .name })) as $vmess_clients |
     ($users_obj.users | map(select((.password // "") != "") | { password: .password, email: .name })) as $trojan_clients |
-    ($users_obj.users | map(.short_id) | unique) as $self_sids |
+    ($users_obj.users | map(.short_id) | unique) as $user_sids |
     (
       [{ type: "field", ip: ["geoip:private"], outboundTag: "block" }]
       + (if $block_bt == 1 then [{ type: "field", protocol: ["bittorrent"], outboundTag: "block" }] else [] end)
     ) as $rules |
     (
-      (
-        if $enable_self == 1 then
-          [{
-            tag: "reality-self",
+      ($nodes_obj.nodes // [])
+      | map(select(.enabled != false and .proto != "hysteria2" and (.port // 0) > 0))
+      | map(
+          . as $n |
+          ($n.feature // "none") as $feat |
+          ($n.security == "reality-self" or $n.security == "reality-steal") as $is_reality |
+          (if $n.transport == "tcp" then "raw" else $n.transport end) as $net |
+          {
+            tag: $n.tag,
             listen: "127.0.0.1",
-            port: $self_port,
-            protocol: "vless",
-            settings: {
-              clients: $vision_clients,
-              decryption: $vless_dec
-            },
-            streamSettings: {
-              network: "raw",
-              security: "reality",
-              realitySettings: (
-                {
-                  target: $nginx_target,
-                  xver: 1,
-                  serverNames: [$domain],
-                  privateKey: $priv,
-                  shortIds: (if ($self_sids | length) > 0 then $self_sids else [$sid] end),
-                  maxTimeDiff: $max_time_diff
-                }
-                + (if $mldsa_seed != "" then { mldsa65Seed: $mldsa_seed } else {} end)
-              ),
-              sockopt: { acceptProxyProtocol: true }
-            },
-            sniffing: {
-              enabled: true,
-              destOverride: ["http", "tls", "quic"],
-              routeOnly: true
-            }
-          }]
-        else [] end
-      )
-      + (
-        ($realities.nodes // [])
-        | map(select(.enabled != false))
-        | map({
-            tag: .tag,
-            listen: "127.0.0.1",
-            port: .port,
-            protocol: "vless",
-            settings: {
-              clients: $vision_clients,
-              decryption: "none"
-            },
-            streamSettings: {
-              network: "raw",
-              security: "reality",
-              realitySettings: {
-                target: .target,
-                xver: 0,
-                serverNames: [.sni],
-                privateKey: .private_key,
-                shortIds: [.short_id],
-                maxTimeDiff: $max_time_diff
-              },
-              sockopt: { acceptProxyProtocol: true }
-            },
-            sniffing: {
-              enabled: true,
-              destOverride: ["http", "tls", "quic"],
-              routeOnly: true
-            }
-          })
-      )
-      + (
-        if $enable_xhttp == 1 and $xhttp_path != "" then
-          [{
-            tag: "xhttp-in",
-            listen: "127.0.0.1",
-            port: $xhttp_port,
-            protocol: "vless",
-            settings: {
-              clients: $plain_vless_clients,
-              decryption: "none"
-            },
-            streamSettings: {
-              network: "xhttp",
-              security: "none",
-              xhttpSettings: {
-                path: $xhttp_path,
-                mode: "auto"
-              }
-            },
-            sniffing: {
-              enabled: true,
-              destOverride: ["http", "tls", "quic"],
-              routeOnly: true
-            }
-          }]
-        else [] end
-      )
-      + (
-        if ($ws_mode == "vless" or $ws_mode == "vmess") and $ws_path != "" then
-          [{
-            tag: "ws-in",
-            listen: "127.0.0.1",
-            port: $ws_port,
-            protocol: $ws_mode,
+            port: $n.port,
+            protocol: $n.proto,
             settings: (
-              if $ws_mode == "vless" then
-                { clients: $plain_vless_clients, decryption: "none" }
-              else
-                { clients: $vmess_clients }
+              if $n.proto == "vless" then {
+                clients: (if ($feat | test("vision")) then $vision_clients else $plain_vless_clients end),
+                decryption: (if ($feat | test("vlessenc")) then $vless_dec else "none" end)
+              }
+              elif $n.proto == "vmess" then {
+                clients: $vmess_clients
+              }
+              else {
+                clients: $trojan_clients
+              }
               end
             ),
-            streamSettings: {
-              network: "ws",
-              security: "none",
-              wsSettings: { path: $ws_path }
-            },
+            streamSettings: (
+              {
+                network: $net,
+                security: (if $is_reality then "reality" else "none" end)
+              }
+              + (if $n.transport == "xhttp" then { xhttpSettings: { path: $n.path, mode: "auto" } } else {} end)
+              + (if $n.transport == "ws" then { wsSettings: { path: $n.path } } else {} end)
+              + (if $n.transport == "grpc" then { grpcSettings: { serviceName: $n.path } } else {} end)
+              + (if $is_reality then {
+                  realitySettings: (
+                    {
+                      target: $n.target,
+                      xver: (if $n.security == "reality-self" then 1 else 0 end),
+                      serverNames: [$n.sni],
+                      privateKey: $n.private_key,
+                      shortIds: (
+                        if $n.security == "reality-self" and ($user_sids | length) > 0 then $user_sids
+                        else [$n.short_id]
+                        end
+                      ),
+                      maxTimeDiff: $max_time_diff
+                    }
+                    + (if ($feat | test("mldsa65")) and $mldsa_seed != "" then { mldsa65Seed: $mldsa_seed } else {} end)
+                  ),
+                  sockopt: { acceptProxyProtocol: true }
+                } else {} end)
+            ),
             sniffing: {
               enabled: true,
               destOverride: ["http", "tls", "quic"],
               routeOnly: true
             }
-          }]
-        else [] end
-      )
-      + (
-        if $enable_trojan == 1 and $trojan_path != "" and ($trojan_clients | length) > 0 then
-          [{
-            tag: "trojan-ws-in",
-            listen: "127.0.0.1",
-            port: $trojan_port,
-            protocol: "trojan",
-            settings: {
-              clients: $trojan_clients
-            },
-            streamSettings: {
-              network: "ws",
-              security: "none",
-              wsSettings: { path: $trojan_path }
-            },
-            sniffing: {
-              enabled: true,
-              destOverride: ["http", "tls", "quic"],
-              routeOnly: true
-            }
-          }]
-        else [] end
-      )
+          }
+        )
     ) as $inbounds |
     {
       log: { loglevel: "warning" },
@@ -447,8 +328,12 @@ build_xray_server_config() { # build_xray_server_config <输出文件>
   ' >"$dest"
 }
 
-# 列出当前所有应监听的 Xray 内部回环端口
+# 列出 nodes.json 中所有应监听的 Xray 内部回环端口
 list_expected_xray_ports() {
+  if [[ -s ${NODES_FILE:-} ]] && command -v jq >/dev/null 2>&1; then
+    jq -r '.nodes[] | select(.enabled != false and .proto != "hysteria2" and (.port // 0) > 0) | .port' "$NODES_FILE" 2>/dev/null || true
+    return 0
+  fi
   local -a ports=()
   (( ${ENABLE_REALITY_SELF:-1} )) && ports+=("$XRAY_SELF_PORT")
   (( ${ENABLE_XHTTP:-0} )) && ports+=("$XRAY_XHTTP_PORT")
@@ -464,8 +349,9 @@ apply_proxy_stack() {
   local xray_tmp="$WORK_DIR/config.json"
   local strategy inbound_cnt handoff=0 nginx_changed=0 xray_changed=0 p
 
+  materialize_nodes_state
   ensure_protocol_tokens
-  ensure_pq_keys
+  ensure_pq_keys_for_nodes
   strategy="$(resolve_outbound_domain_strategy)"
   build_xray_server_config "$xray_tmp"
   inbound_cnt="$(jq -r '.inbounds | length' "$xray_tmp")"

@@ -245,6 +245,7 @@ snapshot_before_change() { # snapshot_before_change [label]
     "$HY2_UNIT" \
     "$SETTINGS_FILE" \
     "$USERS_FILE" \
+    "$NODES_FILE" \
     "$REALITIES_FILE" \
     "$PQ_KEYS_FILE"; do
     if [[ -e $p ]]; then
@@ -287,6 +288,7 @@ rollback_from_snapshot() { # rollback_from_snapshot <snap_dir>
     "$HY2_CONF" \
     "$SETTINGS_FILE" \
     "$USERS_FILE" \
+    "$NODES_FILE" \
     "$REALITIES_FILE"; do
     rel="${p#/}"
     if [[ -e "$snap/fs/$rel" ]]; then

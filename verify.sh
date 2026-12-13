@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# verify.sh -- 全协议健康检查、单 443 Nginx stream 与多 REALITY/Hysteria2/XHTTP/WS/Trojan 验证、抗探测校验与客户端导出。
+# verify.sh -- 基于 nodes.json 的全协议健康检查、单 443 Nginx stream 与多 REALITY/Hysteria2/XHTTP/WS/gRPC/Trojan 验证、抗探测校验与客户端导出。
 #   bash verify.sh             运行全部检查、导出客户端配置并打印链接与二维码
 #   bash verify.sh --no-e2e    跳过端到端代理测试
 #   bash verify.sh --no-qr     不打印终端二维码
@@ -12,6 +12,8 @@ source "$HERE/config.sh"
 source "$HERE/lib/common.sh"
 # shellcheck source=lib/state.sh
 source "$HERE/lib/state.sh"
+# shellcheck source=lib/nodes.sh
+source "$HERE/lib/nodes.sh"
 # shellcheck source=lib/export.sh
 source "$HERE/lib/export.sh"
 
@@ -45,6 +47,8 @@ load_credentials() {
   [[ -n $UUID && -n $PRIVATE_KEY && -n $PUBLIC_KEY && -n $SHORT_ID ]] \
     || die "凭据文件 $CRED_FILE 字段不完整 —— 请先运行 deploy.sh"
   sync_users_state
+  migrate_legacy_to_nodes
+  sync_flags_from_nodes
 }
 
 free_port_from() {
@@ -62,10 +66,12 @@ served_fingerprint() { awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/' "$1" | openss
 check_services() {
   section "服务状态"
   local -a units=(nginx cron)
-  if (( ENABLE_REALITY_SELF || ENABLE_XHTTP || ENABLE_TROJAN || $(realities_enabled_count) > 0 )) || [[ $WS_MODE != none ]]; then
+  if nodes_has_xray; then
     units+=(xray)
   fi
-  (( ENABLE_HY2 )) && units+=(hysteria-server)
+  if nodes_has_hy2; then
+    units+=(hysteria-server)
+  fi
 
   local unit
   for unit in "${units[@]}"; do
@@ -105,7 +111,7 @@ check_listeners() {
   leaked="$(grep -E ":$NGINX_PORT\$" <<<"$tcp" | grep -vx -- "$NGINX_LISTEN:$NGINX_PORT" || true)"
   if [[ -n $leaked ]]; then fail "伪装站端口 $NGINX_PORT 泄露到非回环地址：$leaked"; else pass "伪装站端口 $NGINX_PORT 仅绑定在 $NGINX_LISTEN"; fi
 
-  if (( ENABLE_HY2 )); then
+  if nodes_has_hy2; then
     if grep -qx -- "127.0.0.1:$NGINX_INTERNAL_HTTP_PORT" <<<"$tcp" && [[ $(listener_procs "$NGINX_INTERNAL_HTTP_PORT") == nginx ]]; then
       pass "Hysteria2 内部伪装端口 127.0.0.1:$NGINX_INTERNAL_HTTP_PORT 由 nginx 提供"
     else
@@ -118,14 +124,8 @@ check_listeners() {
     fi
   fi
 
-  local -a xports=()
-  (( ENABLE_REALITY_SELF )) && xports+=("$XRAY_SELF_PORT")
-  (( ENABLE_XHTTP )) && xports+=("$XRAY_XHTTP_PORT")
-  [[ $WS_MODE != none ]] && xports+=("$XRAY_WS_PORT")
-  (( ENABLE_TROJAN )) && xports+=("$XRAY_TROJAN_PORT")
-  for p in $(list_steal_reality_ports); do xports+=("$p"); done
-
-  for p in "${xports[@]}"; do
+  for p in $(nodes_list_xray_ports); do
+    [[ -n $p ]] || continue
     if grep -qx -- "127.0.0.1:$p" <<<"$tcp" && [[ $(listener_procs "$p") == xray ]]; then
       pass "Xray 内部回环 127.0.0.1:$p 正常监听（仅本机可达）"
     else
@@ -249,8 +249,8 @@ check_public_tls() {
     fail "裸连 IP 仍返回了证书"
   fi
 
-  # 外部大站 REALITY 回落真证书校验
-  if [[ -s $REALITIES_FILE ]]; then
+  # 外部大站 REALITY 回落真证书校验（读取 nodes.json）
+  if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
     local sni s_out s_fp
     while IFS= read -r sni; do
       [[ -n $sni ]] || continue
@@ -262,7 +262,7 @@ check_public_tls() {
       else
         fail "外部大站 REALITY ($sni) 回落异常"
       fi
-    done < <(jq -r '.nodes[] | select(.enabled != false) | .sni' "$REALITIES_FILE" 2>/dev/null || true)
+    done < <(jq -r '.nodes[] | select(.enabled != false and .security == "reality-steal") | .sni' "$NODES_FILE" 2>/dev/null || true)
   fi
 }
 
@@ -308,37 +308,42 @@ _run_xray_e2e_cfg() { # _run_xray_e2e_cfg <标签> <配置文件> <socks端口>
 }
 
 check_e2e() {
-  section "端到端代理实测（覆盖全部已启用协议）"
+  section "端到端代理实测（覆盖 nodes.json 中全部已启用 Xray 节点）"
   local address="${PUBLIC_IP:-127.0.0.1}" socks http
   if ! timeout 5 bash -c "exec 3<>/dev/tcp/$address/$XRAY_PORT" 2>/dev/null; then address=127.0.0.1; fi
 
-  # 1. 自偷 REALITY（含可选后量子验证）
-  if (( ENABLE_REALITY_SELF )); then
-    local pq_enc='none' pq_verify=''
-    [[ ${PQ_MODE:-none} == mldsa65 ]] && pq_verify="$(pq_key_field mldsa65_verify)"
-    [[ ${PQ_MODE:-none} == vlessenc ]] && pq_enc="$(pq_key_field vless_encryption)" && [[ -n $pq_enc ]] || true
-    socks="$(free_port_from 18080)"; http="$(free_port_from $((socks + 1)))"
-    render_xray_client_json "$WORK_DIR/e2e-self.json" "$address" "$DOMAIN" "$CLIENT_AUTH_FIELD" "$PUBLIC_KEY" "$SHORT_ID" "$UUID" "$pq_enc" "$pq_verify" "$socks" "$http"
-    _run_xray_e2e_cfg "自偷 REALITY${PQ_MODE:+ (PQ:$PQ_MODE)}" "$WORK_DIR/e2e-self.json" "$socks"
-  fi
+  local rec _uname u_uuid u_sid u_pass
+  rec="$(get_user_record default)"
+  IFS=$'\t' read -r _uname u_uuid u_sid u_pass <<<"$rec"
+  local pq_enc pq_verify
+  pq_enc="$(pq_key_field vless_encryption)"
+  pq_verify="$(pq_key_field mldsa65_verify)"
 
-  # 2. 外部大站 REALITY
-  if [[ -s $REALITIES_FILE ]]; then
-    local sni pbk sid
-    while IFS=$'\t' read -r sni pbk sid; do
-      [[ -n $sni && -n $pbk && -n $sid ]] || continue
-      socks="$(free_port_from 18080)"; http="$(free_port_from $((socks + 1)))"
-      render_xray_client_json "$WORK_DIR/e2e-$(sni_to_slug "$sni").json" "$address" "$sni" "$CLIENT_AUTH_FIELD" "$pbk" "$sid" "$UUID" "none" "" "$socks" "$http"
-      _run_xray_e2e_cfg "外部大站 REALITY:$sni" "$WORK_DIR/e2e-$(sni_to_slug "$sni").json" "$socks"
-    done < <(jq -r '.nodes[] | select(.enabled != false) | [.sni, .public_key, .short_id] | @tsv' "$REALITIES_FILE" 2>/dev/null || true)
-  fi
-
-  # 3. VLESS + XHTTP + TLS
-  if (( ENABLE_XHTTP )) && [[ -n ${XHTTP_PATH:-} ]]; then
-    socks="$(free_port_from 18080)"; http="$(free_port_from $((socks + 1)))"
-    render_xray_xhttp_client_json "$WORK_DIR/e2e-xhttp.json" "127.0.0.1" "$TLS_HOST" "$UUID" "$XHTTP_PATH" "$socks" "$http"
-    _run_xray_e2e_cfg "VLESS+XHTTP+TLS" "$WORK_DIR/e2e-xhttp.json" "$socks"
-  fi
+  local id proto tr sec feat sni port path pbk sid srv eff_sid label cfg
+  while IFS=$'\x1f' read -r id proto tr sec feat sni port path pbk sid; do
+    [[ -n $id && $proto != hysteria2 ]] || continue
+    [[ -n $sni ]] || sni="${CDN_DOMAIN:-$DOMAIN}"
+    if [[ $sec == reality-self ]]; then
+      srv="$address"
+      eff_sid="${u_sid:-$SHORT_ID}"
+      [[ -n $pbk ]] || pbk="$PUBLIC_KEY"
+    elif [[ $sec == reality-steal ]]; then
+      srv="$address"
+      eff_sid="$sid"
+    else
+      srv='127.0.0.1'
+      eff_sid=''
+    fi
+    socks="$(free_port_from 18080)"
+    http="$(free_port_from $((socks + 1)))"
+    cfg="$WORK_DIR/e2e-${id}.json"
+    render_xray_node_client_json "$cfg" "$srv" "$proto" "$tr" "$sec" "$feat" "$sni" "$path" \
+      "$CLIENT_AUTH_FIELD" "$pbk" "$eff_sid" "${u_uuid:-$UUID}" "$u_pass" "$pq_enc" "$pq_verify" "$socks" "$http"
+    label="${id} ${proto^^}+${tr^^}+${sec}"
+    [[ $feat != none ]] && label+="(${feat})"
+    [[ $sec == reality-steal ]] && label+=":${sni}"
+    _run_xray_e2e_cfg "$label" "$cfg" "$socks"
+  done < <(_iter_enabled_nodes_tsv)
 }
 
 main() {

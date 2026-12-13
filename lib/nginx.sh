@@ -251,10 +251,16 @@ ${realip_line}
     gzip_types text/plain text/css text/javascript application/javascript application/json application/xml image/svg+xml;
 
 EOF
-    if [[ ${ENABLE_XHTTP:-0} == 1 && -n ${XHTTP_PATH:-} ]]; then
-      cat <<EOF
-    # VLESS + XHTTP 隐藏反代路径（关闭缓冲，兼容直连与 Cloudflare CDN）
-    location ^~ ${XHTTP_PATH} {
+    # 按 nodes.json 动态生成全部标准 TLS 传输的隐藏反代路径（XHTTP / WebSocket / gRPC）
+    if [[ -s ${NODES_FILE:-} ]] && command -v jq >/dev/null 2>&1; then
+      local nid nproto ntr nport npath
+      while IFS=$'\x1f' read -r nid nproto ntr nport npath; do
+        [[ -n $nid && -n $nport && -n $npath ]] || continue
+        case $ntr in
+          xhttp)
+            cat <<EOF
+    # [${nid}] ${nproto^^} + XHTTP + TLS（关闭缓冲，兼容直连与 Cloudflare CDN）
+    location ^~ ${npath} {
         client_max_body_size 0;
         client_body_buffer_size 512k;
         proxy_http_version 1.1;
@@ -266,16 +272,15 @@ EOF
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_pass http://127.0.0.1:${XRAY_XHTTP_PORT};
+        proxy_pass http://127.0.0.1:${nport};
     }
 
 EOF
-    fi
-
-    if [[ ${WS_MODE:-none} != none && -n ${WS_PATH:-} ]]; then
-      cat <<EOF
-    # ${WS_MODE^^} + WebSocket 隐藏反代路径（非 Upgrade 探测直接返回 404）
-    location = ${WS_PATH} {
+            ;;
+          ws)
+            cat <<EOF
+    # [${nid}] ${nproto^^} + WebSocket + TLS（非 Upgrade 探测直接返回 404）
+    location = ${npath} {
         if (\$http_upgrade != "websocket") { return 404; }
         proxy_http_version 1.1;
         proxy_redirect off;
@@ -286,30 +291,29 @@ EOF
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_pass http://127.0.0.1:${XRAY_WS_PORT};
+        proxy_pass http://127.0.0.1:${nport};
     }
 
 EOF
-    fi
-
-    if [[ ${ENABLE_TROJAN:-0} == 1 && -n ${TROJAN_PATH:-} ]]; then
-      cat <<EOF
-    # Trojan + WebSocket 隐藏反代路径（非 Upgrade 探测直接返回 404）
-    location = ${TROJAN_PATH} {
-        if (\$http_upgrade != "websocket") { return 404; }
-        proxy_http_version 1.1;
-        proxy_redirect off;
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 3600s;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
-        proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_pass http://127.0.0.1:${XRAY_TROJAN_PORT};
+            ;;
+          grpc)
+            local grpc_loc="/${npath#/}"
+            cat <<EOF
+    # [${nid}] ${nproto^^} + gRPC + TLS（非 gRPC 探测直接返回 404）
+    location ^~ ${grpc_loc} {
+        if (\$content_type !~ "application/grpc") { return 404; }
+        client_max_body_size 0;
+        grpc_read_timeout 3600s;
+        grpc_send_timeout 3600s;
+        grpc_set_header Host \$host;
+        grpc_set_header X-Real-IP \$remote_addr;
+        grpc_pass grpc://127.0.0.1:${nport};
     }
 
 EOF
+            ;;
+        esac
+      done < <(jq -r '.nodes[] | select(.enabled != false and .security == "tls" and .proto != "hysteria2") | [(.id // ""), (.proto // ""), (.transport // ""), ((.port // 0)|tostring), (.path // "")] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
     fi
 
     if [[ ${ENABLE_SUB:-0} == 1 && -n ${SUB_TOKEN:-} ]]; then
@@ -365,10 +369,10 @@ EOF
   enable_vhost "$tmp" "$NGINX_INTERNAL_HTTP_CONF"
 }
 
-# 生成 Nginx stream SNI 分流配置（监听公网 TCP $XRAY_PORT）
+# 生成 Nginx stream SNI 分流配置（按 nodes.json 中所有 REALITY 节点 + 主/CDN 域名动态构建）
 render_nginx_stream_conf() { # render_nginx_stream_conf <输出文件>
   local dest=$1
-  local nginx_target
+  local nginx_target domain_mapped=0
   case $NGINX_LISTEN in
     0.0.0.0) nginx_target="127.0.0.1:$NGINX_PORT" ;;
     ::) nginx_target="[::1]:$NGINX_PORT" ;;
@@ -385,19 +389,19 @@ render_nginx_stream_conf() { # render_nginx_stream_conf <输出文件>
 stream {
     map \$ssl_preread_server_name \$srd_backend {
 EOF
-    if [[ ${ENABLE_REALITY_SELF:-1} == 1 ]]; then
-      printf '        %s  127.0.0.1:%s;\n' "$DOMAIN" "$XRAY_SELF_PORT"
-    else
+    if [[ -s ${NODES_FILE:-} ]] && command -v jq >/dev/null 2>&1; then
+      local sni port
+      while IFS=$'\x1f' read -r sni port; do
+        [[ -n $sni && -n $port && $port != 0 ]] || continue
+        printf '        %s  127.0.0.1:%s;\n' "$sni" "$port"
+        [[ ${sni,,} == "$DOMAIN" ]] && domain_mapped=1
+      done < <(jq -r '.nodes[] | select(.enabled != false and (.security == "reality-self" or .security == "reality-steal")) | [(.sni // ""), ((.port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
+    fi
+    if (( ! domain_mapped )); then
       printf '        %s  %s;\n' "$DOMAIN" "$nginx_target"
     fi
     if [[ -n ${CDN_DOMAIN:-} ]]; then
       printf '        %s  %s;\n' "$CDN_DOMAIN" "$nginx_target"
-    fi
-    if [[ -s $REALITIES_FILE ]] && command -v jq >/dev/null 2>&1; then
-      while IFS=$'\t' read -r sni port; do
-        [[ -n $sni && -n $port ]] || continue
-        printf '        %s  127.0.0.1:%s;\n' "$sni" "$port"
-      done < <(jq -r '.nodes[] | select(.enabled != false) | [.sni, (.port | tostring)] | @tsv' "$REALITIES_FILE" 2>/dev/null || true)
     fi
     cat <<EOF
         default  ${nginx_target};

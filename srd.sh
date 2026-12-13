@@ -16,6 +16,8 @@ source "$HERE/config.sh"
 source "$HERE/lib/common.sh"
 # shellcheck source=lib/state.sh
 source "$HERE/lib/state.sh"
+# shellcheck source=lib/nodes.sh
+source "$HERE/lib/nodes.sh"
 # shellcheck source=lib/site.sh
 source "$HERE/lib/site.sh"
 # shellcheck source=lib/settings.sh
@@ -41,14 +43,15 @@ usage() {
 ${CLI_NAME}（${PROJECT_NAME} 日常运维命令行）
 
 用法：
-  ${CLI_NAME} status                              查看服务、端口、BBR、证书天数、协议栈与用户总览
-  ${CLI_NAME} show [用户名]                       打印全部启用协议的分享链接与订阅地址（不含私钥）
+  ${CLI_NAME} status                              查看服务、端口、BBR、证书天数、节点清单与用户总览
+  ${CLI_NAME} node <list|add|del|builder> [...]   添加式节点管理（快捷模板 / 自由搭配协议·传输·安全·特性）
+  ${CLI_NAME} show [用户名]                       打印全部启用节点的分享链接与订阅地址（不含私钥）
   ${CLI_NAME} qr [ip|domain|all|<关键词>] [用户]  终端输出扫码二维码（默认主节点）
   ${CLI_NAME} export [all|uri|b64|xray|clash|singbox] [用户]
                                                   导出全协议客户端配置
   ${CLI_NAME} user <list|add|del> [用户名]        多用户管理（自动同步 Xray + Hysteria2 + 订阅）
   ${CLI_NAME} reality <list|add|del|test> [...]   管理外部大站 REALITY（同走 TCP ${XRAY_PORT}）
-  ${CLI_NAME} proto <list|enable|disable|pq> ...  热开关协议模块（hy2/xhttp/ws-vless/ws-vmess/trojan/pq）
+  ${CLI_NAME} proto <list|enable|disable|pq> ...  快捷开关常用协议（hy2/xhttp/ws-vless/ws-vmess/trojan/grpc/pq）
   ${CLI_NAME} site [status|set <模式> [目标]]     查看或热切换伪装站模式（proxy/tool/custom/minimal）
   ${CLI_NAME} sub <on|off|rotate|url> [用户]      开关或轮换高熵路径静态聚合订阅
   ${CLI_NAME} log [xray|nginx|hy2] [-f]           查看最近 3 天请求/运行日志（-f 实时跟踪）
@@ -67,34 +70,60 @@ require_deployed_creds() {
     || die "凭据文件 $CRED_FILE 不存在或格式异常，请先运行 “${CLI_NAME} deploy”"
   [[ -n $UUID && -n $PRIVATE_KEY && -n $PUBLIC_KEY && -n $SHORT_ID ]] || die "凭据字段不完整，请先运行 “${CLI_NAME} deploy”"
   sync_users_state
+  migrate_legacy_to_nodes
+  sync_flags_from_nodes
+}
+
+_commit_nodes_change() {
+  sync_flags_from_nodes
+  validate_settings
+  save_settings
+  load_settings
+  ensure_protocol_tokens
+  install_cert_reload_hook
+  apply_proxy_stack
+  save_settings
+  apply_hy2_service
+  generate_all_client_exports
 }
 
 cmd_status() {
   section "${PROJECT_NAME} 运行状态总览"
-  local ip4 ip6 cc qdisc xver hver days_left exp steal_cnt u_cnt
+  if [[ -n $DOMAIN ]] && command -v jq >/dev/null 2>&1; then
+    migrate_legacy_to_nodes
+    sync_flags_from_nodes
+  fi
+  local ip4 ip6 cc qdisc xver hver steal_cnt node_cnt u_cnt
   ip4="$(public_ipv4 || true)"
   ip6="$(public_ipv6 || true)"
   cc="$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo unknown)"
   qdisc="$(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo unknown)"
   xver="$(xray_installed_version || true)"
   hver="$(hy2_installed_version || true)"
-  steal_cnt="$(realities_enabled_count)"
+  node_cnt="$(nodes_count)"
+  steal_cnt="$(nodes_steal_count)"
   u_cnt="$(users_count)"
 
   printf '  主域名         : %s%s\n' "${DOMAIN:-（未配置）}" "${CDN_DOMAIN:+  |  CDN 子域名: $CDN_DOMAIN}"
   printf '  公网 IPv4/IPv6 : %s / %s\n' "${ip4:-无}" "${ip6:-无}"
-  printf '  已启用协议栈   : %s（外部大站 REALITY: %s 个）\n' "$(format_protocol_summary)" "$steal_cnt"
+  printf '  已启用节点数   : %s 个（外部大站 REALITY: %s 个）\n' "$node_cnt" "$steal_cnt"
+  printf '  协议栈摘要     : %s\n' "$(format_protocol_summary)"
   printf '  伪装站模式     : %s%s\n' "$SITE_MODE" "$( [[ $SITE_MODE == proxy ]] && echo " → $SITE_PROXY_URL" || true )"
   printf '  多用户 / 订阅  : %s 位用户 | 静态订阅：%s\n' "$u_cnt" "$( (( ENABLE_SUB )) && echo "开启" || echo "关闭" )"
   printf '  核心版本       : Xray %s | Hysteria2 %s\n' "${xver:-未装}" "${hver:-未装}"
   printf '  拥塞控制/队列  : %s / %s\n' "$cc" "$qdisc"
 
   if [[ -n $DOMAIN && -s $CERT_FULLCHAIN ]]; then
+    local exp days_left
     exp="$(cert_expiry)"
     days_left="$(cert_days_left)"
     printf '  TLS 证书       : 有效至 %s（剩余 %s 天）\n' "$exp" "${days_left:-?}"
   else
     printf '  TLS 证书       : 未找到（%s）\n' "$CERT_FULLCHAIN"
+  fi
+
+  if (( node_cnt > 0 )); then
+    print_nodes_table
   fi
 
   printf '\n  %s\n' "核心服务状态："
@@ -108,16 +137,94 @@ cmd_status() {
   done
 
   printf '\n  %s\n' "关键端口监听："
-  local p procs
-  for p in 80 "$XRAY_PORT" "$NGINX_PORT" $( (( ENABLE_HY2 )) && echo "$NGINX_INTERNAL_HTTP_PORT" ) $(list_expected_xray_ports); do
+  local p procs has_hy2=0
+  if nodes_has_hy2 || (( ENABLE_HY2 )); then has_hy2=1; fi
+  for p in 80 "$XRAY_PORT" "$NGINX_PORT" $( (( has_hy2 )) && echo "$NGINX_INTERNAL_HTTP_PORT" ) $(list_expected_xray_ports); do
     procs="$(listener_procs "$p" | tr '\n' ',' | sed 's/,$//')"
     printf '    TCP %-6s → %s\n' "$p" "${procs:-（未监听）}"
   done
-  if (( ENABLE_HY2 )); then
+  if (( has_hy2 )); then
     local uprocs
     uprocs="$({ ss -Hlunp "sport = :$HY2_PORT" 2>/dev/null || true; } | grep -oE 'users:\(\("[^"]+"' | cut -d'"' -f2 | sort -u | tr '\n' ',' | sed 's/,$//' || true)"
     printf '    UDP %-6s → %s\n' "$HY2_PORT" "${uprocs:-（未监听）}"
   fi
+}
+
+cmd_node() {
+  need_root
+  require_deployed_creds
+  local sub="${1:-list}"
+  if (($#)); then shift; fi
+
+  case $sub in
+    list | ls)
+      print_nodes_table
+      printf '\n%s\n' "${C_DIM}添加节点：${CLI_NAME} node add（交互式）或 ${CLI_NAME} node add <协议> <传输> <安全> <特性> [SNI] | 删除：${CLI_NAME} node del <ID>${C_RESET}"
+      ;;
+    add)
+      if (($# == 0)); then
+        INTERACTIVE=1
+        snapshot_before_change node-add
+        local before_cnt
+        before_cnt="$(nodes_count)"
+        printf '\n%s\n' "添加方式： 1) 从快捷模板添加  2) 自由搭配新建节点（协议 → 传输 → 安全 → 特性，自动校验兼容性）"
+        local pick=''
+        prompt_input pick "请选择 [回车 = 2]："
+        case "${pick:-2}" in
+          1) prompt_quick_template_node || return 0 ;;
+          *) prompt_custom_combo_node || return 0 ;;
+        esac
+        if (( $(nodes_count) > before_cnt )); then
+          _commit_nodes_change
+          ok "新节点已热生效并刷新客户端配置与订阅"
+          print_nodes_table
+        fi
+      elif (($# >= 4 && $# <= 5)); then
+        local proto="${1,,}" tr="${2,,}" sec="${3,,}" feat="${4,,}" sni="${5:-}"
+        sni="${sni,,}"
+        if [[ $sec == reality-steal ]]; then
+          [[ -n $sni ]] || die "reality-steal 必须提供外部大站 SNI（第 5 个参数）"
+          check_domain "$sni" || exit 1
+        fi
+        validate_node_combo "$proto" "$tr" "$sec" "$feat" "$sni" || exit 1
+        snapshot_before_change "node-add-${proto}-${tr}"
+        local new_id
+        new_id="$(append_node_record "$proto" "$tr" "$sec" "$feat" "$sni")"
+        _commit_nodes_change
+        ok "已添加节点 [$new_id]（${proto}+${tr}+${sec}+${feat}）并热生效"
+        print_nodes_table
+      else
+        die "用法：${CLI_NAME} node add  或  ${CLI_NAME} node add <vless|vmess|trojan|hysteria2> <tcp|xhttp|ws|grpc|quic> <reality-self|reality-steal|tls> <none|vision|vlessenc|mldsa65|vision+vlessenc|vision+mldsa65> [SNI]"
+      fi
+      ;;
+    builder | edit)
+      INTERACTIVE=1
+      snapshot_before_change node-builder
+      run_interactive_node_builder
+      _commit_nodes_change
+      ok "节点清单已热更新并刷新客户端配置与订阅"
+      print_nodes_table
+      ;;
+    del | rm | remove)
+      local key="${1:-}"
+      [[ -n $key ]] || die "用法：${CLI_NAME} node del <节点ID（如 n2）| SNI | Tag>"
+      local k_low="${key,,}"
+      if ! jq -e --arg k "$k_low" '.nodes[] | select(((.id // "") | ascii_downcase) == $k or ((.sni // "") | ascii_downcase) == $k or ((.tag // "") | ascii_downcase) == $k)' "$NODES_FILE" >/dev/null 2>&1; then
+        die "未找到匹配 “$key” 的节点（运行 ${CLI_NAME} node list 查看 ID）"
+      fi
+      local remain
+      remain="$(jq -r --arg k "$k_low" '[.nodes[] | select(.enabled != false and ((.id // "") | ascii_downcase) != $k and ((.sni // "") | ascii_downcase) != $k and ((.tag // "") | ascii_downcase) != $k)] | length' "$NODES_FILE")"
+      (( remain > 0 )) || die "不能删除最后一个可用节点（至少需保留 1 个节点）"
+      snapshot_before_change "node-del-${k_low}"
+      remove_node_by_id "$k_low"
+      _commit_nodes_change
+      ok "已删除节点 “$key” 并热更新服务与订阅"
+      print_nodes_table
+      ;;
+    *)
+      die "未知 node 子命令：$sub（可选：list / add / del / builder）"
+      ;;
+  esac
 }
 
 cmd_show() {
@@ -150,8 +257,12 @@ cmd_export() {
     all) print_client_summary "$u" ;;
     uri | links) cat "$out_dir/links.txt" ;;
     b64 | base64) cat "$out_dir/links.b64" ;;
-    xray) [[ -f $out_dir/xray-client.json ]] && cat "$out_dir/xray-client.json" || die "当前未启用 REALITY，无 xray-client.json" ;;
-    xhttp) [[ -f $out_dir/xray-client-xhttp.json ]] && cat "$out_dir/xray-client-xhttp.json" || die "当前未启用 XHTTP" ;;
+    xray) [[ -f $out_dir/xray-client.json ]] && cat "$out_dir/xray-client.json" || die "当前未启用任何 Xray 节点，无 xray-client.json" ;;
+    xhttp)
+      local xf
+      xf="$(ls "$out_dir"/xray-client-*-xhttp.json 2>/dev/null | head -n 1 || true)"
+      [[ -n $xf && -f $xf ]] && cat "$xf" || die "当前未启用 XHTTP 节点"
+      ;;
     clash | mihomo) cat "$out_dir/clash-mihomo.yaml" ;;
     singbox | sing-box) cat "$out_dir/sing-box.json" ;;
     *) die "未知导出格式：$fmt（可选：all / uri / b64 / xray / xhttp / clash / singbox）" ;;
@@ -215,19 +326,16 @@ cmd_reality() {
       need_root
       require_deployed_creds
       section "已配置的 REALITY 节点（共用公网 TCP $XRAY_PORT）"
-      printf '  %-8s %-30s %-18s %-26s %-10s %s\n' '类型' 'SNI' '本地回环' '回落目标' 'ShortID' 'PublicKey(前缀)'
-      if (( ENABLE_REALITY_SELF )); then
-        printf '  %-8s %-30s %-18s %-26s %-10s %s\n' \
-          '自偷主力' "$DOMAIN" "127.0.0.1:$XRAY_SELF_PORT" "$NGINX_LISTEN:$NGINX_PORT (xver=1)" "$SHORT_ID" "${PUBLIC_KEY:0:14}..."
-      fi
-      if [[ -s $REALITIES_FILE ]]; then
-        local sni port target sid pbk
-        while IFS=$'\t' read -r sni port target sid pbk; do
-          [[ -n $sni ]] || continue
-          printf '  %-8s %-30s %-18s %-26s %-10s %s\n' \
-            '外部大站' "$sni" "127.0.0.1:$port" "$target (xver=0)" "$sid" "${pbk:0:14}..."
-        done < <(jq -r '.nodes[] | select(.enabled != false) | [.sni, (.port|tostring), .target, .short_id, .public_key] | @tsv' "$REALITIES_FILE" 2>/dev/null || true)
-      fi
+      printf '  %-5s %-8s %-11s %-26s %-16s %-14s %-10s %s\n' 'ID' '类型' '传输' 'SNI' '本地回环' '特性' 'ShortID' 'PublicKey(前缀)'
+      local id sec tr sni port feat sid pbk label
+      while IFS=$'\x1f' read -r id sec tr sni port feat sid pbk; do
+        [[ -n $id ]] || continue
+        if [[ $sec == reality-self ]]; then label='自偷主力'; else label='外部大站'; fi
+        printf '  %-5s %-8s %-11s %-26s %-16s %-14s %-10s %s\n' \
+          "$id" "$label" "$tr" "$sni" "127.0.0.1:$port" "$feat" "${sid:-$SHORT_ID}" "${pbk:0:14}..."
+      done < <(jq -r '.nodes[] | select(.enabled != false and (.security == "reality-self" or .security == "reality-steal")) | [
+        (.id // ""), (.security // ""), (.transport // ""), (.sni // ""), ((.port // 0)|tostring), (.feature // "none"), (.short_id // ""), (.public_key // "")
+      ] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
       ;;
     add)
       need_root
@@ -250,11 +358,9 @@ cmd_reality() {
       fi
       [[ -n $target ]] || die "请指定外部大站域名或传 --auto"
 
-      ensure_realities_file
       snapshot_before_change reality-add
       add_steal_reality_node "$target" "$force" || die "未能添加外部大站 REALITY（$target）"
-      apply_proxy_stack
-      generate_all_client_exports
+      _commit_nodes_change
       print_client_summary
       if [[ -t 1 ]]; then print_qr_codes "${target,,}"; fi
       ;;
@@ -264,12 +370,15 @@ cmd_reality() {
       local target="${1:-}"
       target="${target,,}"
       [[ -n $target ]] || die "用法：${CLI_NAME} reality del <外部大站域名>"
-      [[ $target != "$DOMAIN" ]] || die "不能删除主自偷节点；如需停用请用 ${CLI_NAME} proto disable reality-self"
-      reality_sni_exists "$target" || die "未找到外部大站 REALITY 节点：$target"
+      [[ $target != "$DOMAIN" ]] || die "不能用本命令删除主自偷节点；请使用 ${CLI_NAME} node del <ID> 或 ${CLI_NAME} proto disable reality-self"
+      nodes_has_steal_sni "$target" || die "未找到外部大站 REALITY 节点：$target"
+      local remain
+      remain="$(jq -r --arg s "$target" '[.nodes[] | select(.enabled != false and ((.security != "reality-steal") or (((.sni // "") | ascii_downcase) != $s)))] | length' "$NODES_FILE")"
+      (( remain > 0 )) || die "不能删除最后一个可用节点"
       snapshot_before_change reality-del
-      remove_reality_node_record "$target"
-      apply_proxy_stack
-      generate_all_client_exports
+      remove_node_by_id "$target"
+      remove_reality_node_record "$target" >/dev/null 2>&1 || true
+      _commit_nodes_change
       ok "已移除外部大站 REALITY（$target）并刷新客户端配置与订阅"
       ;;
     test)
@@ -289,51 +398,91 @@ cmd_proto() {
   if (($#)); then shift; fi
   case $sub in
     list | ls)
-      section "协议模块状态"
-      printf '  %-18s : %s\n' "reality-self" "$( (( ENABLE_REALITY_SELF )) && echo "开启（TCP $XRAY_PORT → 127.0.0.1:$XRAY_SELF_PORT）" || echo 关闭 )"
-      printf '  %-18s : %s\n' "reality-steal" "$(realities_enabled_count) 个外部大站（用 srd reality list 查看）"
-      printf '  %-18s : %s\n' "hy2" "$( (( ENABLE_HY2 )) && echo "开启（UDP $HY2_PORT）" || echo 关闭 )"
-      printf '  %-18s : %s\n' "xhttp" "$( (( ENABLE_XHTTP )) && echo "开启（路径 $XHTTP_PATH，Host $TLS_HOST）" || echo 关闭 )"
-      printf '  %-18s : %s\n' "ws" "$( [[ $WS_MODE != none ]] && echo "开启（${WS_MODE^^}，路径 $WS_PATH，Host $TLS_HOST）" || echo 关闭 )"
-      printf '  %-18s : %s\n' "trojan" "$( (( ENABLE_TROJAN )) && echo "开启（WS，路径 $TROJAN_PATH，Host $TLS_HOST）" || echo 关闭 )"
-      printf '  %-18s : %s\n' "pq (后量子)" "$PQ_MODE"
+      print_nodes_table
+      printf '\n%s\n' "${C_DIM}快捷开关：${CLI_NAME} proto <enable|disable> <reality-self|hy2|xhttp|ws-vless|ws-vmess|trojan|grpc-vless|grpc-trojan> | 后量子：${CLI_NAME} proto pq <none|mldsa65|vlessenc>${C_RESET}"
+      printf '%s\n' "${C_DIM}自由组合任意节点：${CLI_NAME} node add  或  ${CLI_NAME} node builder${C_RESET}"
       ;;
     enable | disable)
-      local mod="${1:-}" val=1
-      [[ $sub == disable ]] && val=0
-      [[ -n $mod ]] || die "用法：${CLI_NAME} proto ${sub} <reality-self|hy2|xhttp|ws-vless|ws-vmess|trojan>"
+      local mod="${1:-}"
+      [[ -n $mod ]] || die "用法：${CLI_NAME} proto ${sub} <reality-self|hy2|xhttp|ws-vless|ws-vmess|trojan|grpc-vless|grpc-trojan>"
       snapshot_before_change "proto-${sub}-${mod}"
-      case ${mod,,} in
-        reality-self | self) ENABLE_REALITY_SELF=$val ;;
-        hy2 | hysteria2) ENABLE_HY2=$val ;;
-        xhttp) ENABLE_XHTTP=$val ;;
-        ws-vless) [[ $val == 1 ]] && WS_MODE=vless || WS_MODE=none ;;
-        ws-vmess) [[ $val == 1 ]] && WS_MODE=vmess || WS_MODE=none ;;
-        ws) [[ $val == 1 ]] && WS_MODE=vless || WS_MODE=none ;;
-        trojan) ENABLE_TROJAN=$val ;;
-        *) die "未知协议模块：$mod（可选：reality-self / hy2 / xhttp / ws-vless / ws-vmess / trojan）" ;;
-      esac
-      validate_settings
-      save_settings
-      load_settings
-      ensure_protocol_tokens
-      install_cert_reload_hook
-      apply_proxy_stack
-      apply_hy2_service
-      generate_all_client_exports
-      ok "协议模块 $mod 已${sub}，当前协议栈：$(format_protocol_summary)"
+      local tmp="$NODES_FILE.tmp.$$"
+      if [[ $sub == enable ]]; then
+        case ${mod,,} in
+          reality-self | self)
+            nodes_has_reality_self || append_node_record vless tcp reality-self vision "$DOMAIN" "$XRAY_SELF_PORT" >/dev/null ;;
+          hy2 | hysteria2)
+            nodes_has_hy2 || append_node_record hysteria2 quic tls none "$DOMAIN" "$HY2_PORT" >/dev/null ;;
+          xhttp)
+            jq -e '.nodes[] | select(.enabled != false and .proto == "vless" and .transport == "xhttp" and .security == "tls")' "$NODES_FILE" >/dev/null 2>&1 \
+              || append_node_record vless xhttp tls none "${CDN_DOMAIN:-$DOMAIN}" >/dev/null ;;
+          ws-vless | ws)
+            jq -e '.nodes[] | select(.enabled != false and .proto == "vless" and .transport == "ws" and .security == "tls")' "$NODES_FILE" >/dev/null 2>&1 \
+              || append_node_record vless ws tls none "${CDN_DOMAIN:-$DOMAIN}" >/dev/null ;;
+          ws-vmess)
+            jq -e '.nodes[] | select(.enabled != false and .proto == "vmess" and .transport == "ws" and .security == "tls")' "$NODES_FILE" >/dev/null 2>&1 \
+              || append_node_record vmess ws tls none "${CDN_DOMAIN:-$DOMAIN}" >/dev/null ;;
+          trojan)
+            jq -e '.nodes[] | select(.enabled != false and .proto == "trojan" and .transport == "ws" and .security == "tls")' "$NODES_FILE" >/dev/null 2>&1 \
+              || append_node_record trojan ws tls none "${CDN_DOMAIN:-$DOMAIN}" >/dev/null ;;
+          grpc-vless)
+            jq -e '.nodes[] | select(.enabled != false and .proto == "vless" and .transport == "grpc" and .security == "tls")' "$NODES_FILE" >/dev/null 2>&1 \
+              || append_node_record vless grpc tls none "${CDN_DOMAIN:-$DOMAIN}" >/dev/null ;;
+          grpc-trojan)
+            jq -e '.nodes[] | select(.enabled != false and .proto == "trojan" and .transport == "grpc" and .security == "tls")' "$NODES_FILE" >/dev/null 2>&1 \
+              || append_node_record trojan grpc tls none "${CDN_DOMAIN:-$DOMAIN}" >/dev/null ;;
+          *)
+            die "未知协议模块：$mod（可选：reality-self / hy2 / xhttp / ws-vless / ws-vmess / trojan / grpc-vless / grpc-trojan）" ;;
+        esac
+      else
+        local filter=''
+        case ${mod,,} in
+          reality-self | self) filter='.security != "reality-self"' ;;
+          hy2 | hysteria2) filter='.proto != "hysteria2"' ;;
+          xhttp) filter='(.transport == "xhttp" and .security == "tls") | not' ;;
+          ws-vless) filter='(.proto == "vless" and .transport == "ws") | not' ;;
+          ws-vmess) filter='(.proto == "vmess" and .transport == "ws") | not' ;;
+          ws) filter='((.proto == "vless" or .proto == "vmess") and .transport == "ws") | not' ;;
+          trojan) filter='.proto != "trojan"' ;;
+          grpc-vless) filter='(.proto == "vless" and .transport == "grpc" and .security == "tls") | not' ;;
+          grpc-trojan) filter='(.proto == "trojan" and .transport == "grpc" and .security == "tls") | not' ;;
+          *)
+            die "未知协议模块：$mod（可选：reality-self / hy2 / xhttp / ws-vless / ws-vmess / trojan / grpc-vless / grpc-trojan）" ;;
+        esac
+        local remain
+        remain="$(jq -r "[.nodes[] | select($filter)] | length" "$NODES_FILE")"
+        (( remain > 0 )) || die "关闭 $mod 后将没有任何可用节点，已中止"
+        jq ".nodes |= map(select($filter))" "$NODES_FILE" >"$tmp"
+        chmod 600 "$tmp"
+        mv -f "$tmp" "$NODES_FILE"
+      fi
+      _commit_nodes_change
+      ok "协议模块 $mod 已${sub}，当前节点：$(format_protocol_summary)"
       ;;
     pq)
       local mode="${1:-}"
       check_pq_mode "$mode" || die "用法：${CLI_NAME} proto pq <none|mldsa65|vlessenc>"
+      mode="${mode,,}"
+      if ! nodes_has_reality_self; then
+        die "当前没有自偷 REALITY 节点；请使用 “${CLI_NAME} node add” 直接为任意 VLESS 节点配置后量子特性。"
+      fi
       snapshot_before_change "proto-pq-$mode"
-      PQ_MODE="${mode,,}"
-      save_settings
-      load_settings
-      ensure_pq_keys
-      apply_proxy_stack
-      generate_all_client_exports
-      ok "后量子模式已切换为：$PQ_MODE（注意：mldsa65/vlessenc 仅推荐纯 Xray/v2rayN/v2rayNG 客户端）"
+      local tmp="$NODES_FILE.tmp.$$"
+      jq --arg m "$mode" '
+        .nodes |= map(if .security == "reality-self" then
+          .feature = (
+            if .transport == "tcp" then
+              (if $m == "none" then "vision" else ("vision+" + $m) end)
+            else
+              $m
+            end
+          )
+        else . end)
+      ' "$NODES_FILE" >"$tmp"
+      chmod 600 "$tmp"
+      mv -f "$tmp" "$NODES_FILE"
+      _commit_nodes_change
+      ok "主自偷 REALITY 后量子模式已切换为：$PQ_MODE（注意：mldsa65/vlessenc 仅推荐纯 Xray/v2rayN/v2rayNG 客户端）"
       ;;
     *)
       die "未知 proto 子命令：$sub（可选：list / enable / disable / pq）"
@@ -459,6 +608,7 @@ main() {
   if (($#)); then shift; fi
   case $cmd in
     status) cmd_status ;;
+    node | nodes) cmd_node "$@" ;;
     show | links) cmd_show "$@" ;;
     qr) cmd_qr "$@" ;;
     export) cmd_export "$@" ;;

@@ -265,7 +265,9 @@ validate_settings() {
     printf '  ✗ 80 端口保留给证书验证，入口、伪装站和内部回环都不能使用它\n' >&2
     ok=0
   fi
-  if (( ok )) && (( ENABLE_REALITY_SELF == 0 && ENABLE_HY2 == 0 && ENABLE_XHTTP == 0 && ENABLE_TROJAN == 0 )) && [[ $WS_MODE == none ]]; then
+  local n_cnt=0
+  if declare -F nodes_count >/dev/null 2>&1; then n_cnt="$(nodes_count)"; fi
+  if (( ok && n_cnt == 0 )) && (( ENABLE_REALITY_SELF == 0 && ENABLE_HY2 == 0 && ENABLE_XHTTP == 0 && ENABLE_TROJAN == 0 )) && [[ $WS_MODE == none ]]; then
     printf '  ✗ 至少需要启用一种代理协议\n' >&2
     ok=0
   fi
@@ -274,6 +276,14 @@ validate_settings() {
 
 # 生成当前已选协议摘要（用于回显）
 format_protocol_summary() {
+  if [[ -s ${NODES_FILE:-} ]] && command -v jq >/dev/null 2>&1; then
+    local summary
+    summary="$(jq -r '[.nodes[] | select(.enabled != false) | (.proto + "+" + .transport + "+" + .security + (if .feature != "none" then "(" + .feature + ")" else "" end))] | join(" | ")' "$NODES_FILE" 2>/dev/null || true)"
+    if [[ -n $summary ]]; then
+      printf '%s' "$summary"
+      return 0
+    fi
+  fi
   local -a parts=()
   (( ENABLE_REALITY_SELF )) && parts+=("VLESS+Vision+REALITY")
   (( ENABLE_HY2 )) && parts+=("Hysteria2(UDP:${HY2_PORT})")
@@ -346,91 +356,34 @@ prompt_site_settings() {
   esac
 }
 
-# 交互选择协议方案矩阵（预设 + 自定义 + 可选后量子 + 可选 CDN 子域名）
+# 交互选择协议方案（3 套快捷预设 + 添加式自由搭配节点构建器 + 可选 CDN 子域名）
 prompt_protocol_matrix() {
   printf '\n%s\n' "-- 协议与安全方案选择（单 443 端口复用）--"
-  printf '%s\n' "  1) 推荐双栈（默认）：自偷 VLESS+Vision+REALITY (TCP) + Hysteria2 (UDP 443 晚高峰提速)"
-  printf '%s\n' "  2) 全能立体抗封：自偷 REALITY + Hysteria2 + VLESS+XHTTP+TLS（支持 CDN 复活）+ 可选外部大站"
-  printf '%s\n' "  3) 极简纯净：仅自偷 VLESS+Vision+REALITY (TCP)"
-  printf '%s\n' "  4) 自定义逐项挑选（VLESS / VMess / Trojan / Hysteria2 / TCP / WS / XHTTP / REALITY / TLS / 后量子）"
+  printf '%s\n' "  1) 推荐双栈（默认）：自偷 VLESS+TCP(Vision)+REALITY + Hysteria2 (UDP 443)"
+  printf '%s\n' "  2) 全能立体抗封：自偷 REALITY + Hysteria2 + VLESS+XHTTP+TLS（支持 CDN 复活）"
+  printf '%s\n' "  3) 极简纯净：仅自偷 VLESS+TCP(Vision)+REALITY"
+  printf '%s\n' "  4) 自定义添加节点（支持快捷模板 + 协议/传输/安全/特性自由搭配，不支持组合自动拦截）"
 
   local preset=''
   prompt_input preset "请选择部署方案 [回车 = 1]："
   preset="${preset:-1}"
 
   case $preset in
-    1)
-      ENABLE_REALITY_SELF=1
-      ENABLE_HY2=1
-      ENABLE_XHTTP=0
-      WS_MODE=none
-      ENABLE_TROJAN=0
-      PQ_MODE=none
-      ;;
-    2)
-      ENABLE_REALITY_SELF=1
-      ENABLE_HY2=1
-      ENABLE_XHTTP=1
-      WS_MODE=none
-      ENABLE_TROJAN=0
-      PQ_MODE=none
-      ;;
-    3)
-      ENABLE_REALITY_SELF=1
-      ENABLE_HY2=0
-      ENABLE_XHTTP=0
-      WS_MODE=none
-      ENABLE_TROJAN=0
-      PQ_MODE=none
+    1 | 2 | 3)
+      apply_preset_nodes "$preset"
       ;;
     4)
-      printf '\n%s\n' "  [自定义协议矩阵]（直接回车采用方括号默认值）："
-      if ask_yn "  · 启用自偷 VLESS + TCP(Vision) + REALITY（主力直连）？[Y/n] " y; then ENABLE_REALITY_SELF=1; else ENABLE_REALITY_SELF=0; fi
-      if ask_yn "  · 启用 Hysteria2（UDP 443 QUIC，晚高峰高丢包提速）？[Y/n] " y; then ENABLE_HY2=1; else ENABLE_HY2=0; fi
-      if ask_yn "  · 启用 VLESS + XHTTP + TLS（Xray 新一代传输，支持过 Cloudflare CDN）？[y/N] " n; then ENABLE_XHTTP=1; else ENABLE_XHTTP=0; fi
-
-      printf '%s\n' "  · WebSocket + TLS 传输（经典 CDN 兜底，广泛兼容老客户端）："
-      printf '%s\n' "      0) 不启用（默认）  1) VLESS + WS + TLS  2) VMess + WS + TLS"
-      local ws_pick=''
-      prompt_input ws_pick "    请选择 WS 协议 [回车 = 0]："
-      case "${ws_pick:-0}" in
-        1) WS_MODE=vless ;;
-        2) WS_MODE=vmess ;;
-        *) WS_MODE=none ;;
-      esac
-
-      if ask_yn "  · 启用 Trojan + WS + TLS（支持过 CDN，四端广泛兼容）？[y/N] " n; then ENABLE_TROJAN=1; else ENABLE_TROJAN=0; fi
-
-      if (( ENABLE_REALITY_SELF )); then
-        printf '%s\n' "  · 后量子加密实验项（⚠️ 开启后 Shadowrocket / 标准 Mihomo / 部分 sing-box 暂不兼容，仅推荐纯 Xray/v2rayN/v2rayNG）："
-        printf '%s\n' "      0) 关闭（默认，四端 100% 兼容）"
-        printf '%s\n' "      1) VLESS Encryption (ML-KEM-768) 协议层后量子加密（推荐后量子尝鲜，兼容自偷 ECC 证书）"
-        printf '%s\n' "      2) ML-DSA-65 后量子签名（要求伪装证书链 >= 3500B；Let's Encrypt ECC 证书过短时会自动回退到 ML-KEM-768）"
-        local pq_pick=''
-        prompt_input pq_pick "    请选择后量子模式 [回车 = 0]："
-        case "${pq_pick:-0}" in
-          1) PQ_MODE=vlessenc ;;
-          2) PQ_MODE=mldsa65 ;;
-          *) PQ_MODE=none ;;
-        esac
-      else
-        PQ_MODE=none
-      fi
+      run_interactive_node_builder
       ;;
     *)
-      ENABLE_REALITY_SELF=1
-      ENABLE_HY2=1
-      ENABLE_XHTTP=0
-      WS_MODE=none
-      ENABLE_TROJAN=0
-      PQ_MODE=none
+      apply_preset_nodes 1
       ;;
   esac
 
-  # 若启用了任何普通 TLS 传输（XHTTP / WS / Trojan），询问是否配独立 CDN 子域名
-  if (( ENABLE_XHTTP || ENABLE_TROJAN )) || [[ $WS_MODE != none ]]; then
-    printf '\n%s\n' "  提示：若打算把 XHTTP/WS/Trojan 套上 Cloudflare CDN（小黄云）做 IP 被墙兜底，建议配一个独立子域名（如 cdn.${DOMAIN#*.}），"
-    printf '%s\n' "       避免和主域名直连 REALITY 冲突（签完证书后再去 Cloudflare 点亮小黄云）；直接回车则复用主域名直连。"
+  # 若待部署列表中包含任何普通 TLS 传输（xhttp / ws / grpc），询问是否绑定独立 CDN 子域名
+  if nodes_has_tls_transport; then
+    printf '\n%s\n' "  提示：检测到你启用了标准 TLS 传输节点（XHTTP/WS/gRPC）。若打算套 Cloudflare CDN（小黄云）做 IP 被墙兜底，"
+    printf '%s\n' "       建议配一个独立子域名（如 cdn.${DOMAIN#*.}），避免与主域名直连 REALITY 冲突；直接回车则复用主域名。"
     local cdn_in=''
     prompt_input cdn_in "  请输入可选 CDN 子域名 [回车 = ${CDN_DOMAIN:-复用主域名}]："
     if [[ -n $cdn_in ]]; then

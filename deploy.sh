@@ -9,6 +9,8 @@ source "$HERE/config.sh"
 source "$HERE/lib/common.sh"
 # shellcheck source=lib/state.sh
 source "$HERE/lib/state.sh"
+# shellcheck source=lib/nodes.sh
+source "$HERE/lib/nodes.sh"
 # shellcheck source=lib/site.sh
 source "$HERE/lib/site.sh"
 # shellcheck source=lib/settings.sh
@@ -51,7 +53,7 @@ preflight() {
       [[ $proc == nginx ]] || die "TCP 端口 $p 已被 “$proc” 占用。请先停止该服务后重试。"
     done
   done
-  if (( ENABLE_HY2 )); then
+  if nodes_has_hy2 || (( ENABLE_HY2 )); then
     for proc in $(listener_procs "$NGINX_INTERNAL_HTTP_PORT"); do
       [[ $proc == nginx ]] || die "内部回环 TCP 端口 $NGINX_INTERNAL_HTTP_PORT 已被 “$proc” 占用。"
     done
@@ -256,8 +258,10 @@ main() {
   ensure_renewal
   install_xray
   ensure_credentials
+  migrate_legacy_to_nodes
   materialize_pending_steal_realities
   apply_proxy_stack
+  save_settings
   apply_hy2_service
   install_cli_links
   ensure_firewall

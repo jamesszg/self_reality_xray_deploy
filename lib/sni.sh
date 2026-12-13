@@ -49,10 +49,10 @@ run_sni_tls_test() { # run_sni_tls_test [传递给 sni_tls_test.sh 的参数...]
   return "$rc"
 }
 
-# 校验并把一个外部大站 SNI 写入 realities.json（依赖已安装的 $XRAY_BIN 生成密钥）
+# 校验并把一个外部大站 SNI 写入 nodes.json（依赖已安装的 $XRAY_BIN 生成密钥）
 # 返回 0 表示成功添加，1 表示跳过/失败
-add_steal_reality_node() { # add_steal_reality_node <sni> [force=0|1]
-  local sni="${1,,}" force="${2:-0}"
+add_steal_reality_node() { # add_steal_reality_node <sni> [force=0|1] [transport=tcp] [feature=vision]
+  local sni="${1,,}" force="${2:-0}" transport="${3:-tcp}" feature="${4:-vision}"
   sni="${sni#https://}"
   sni="${sni#http://}"
   sni="${sni%%/*}"
@@ -66,13 +66,17 @@ add_steal_reality_node() { # add_steal_reality_node <sni> [force=0|1]
     warn "域名 $sni 已用于主自偷 REALITY，无需重复添加为外部大站。"
     return 1
   fi
-  if reality_sni_exists "$sni"; then
-    ok "外部大站 REALITY（$sni）已存在，沿用现有配置"
+  if declare -F nodes_has_steal_sni >/dev/null 2>&1 && nodes_has_steal_sni "$sni"; then
+    ok "外部大站 REALITY（$sni）已在节点列表中，沿用现有配置"
     return 0
   fi
 
   local existing_cnt
-  existing_cnt="$(realities_enabled_count)"
+  if declare -F nodes_steal_count >/dev/null 2>&1; then
+    existing_cnt="$(nodes_steal_count)"
+  else
+    existing_cnt="$(realities_enabled_count)"
+  fi
   if (( existing_cnt >= 2 )); then
     warn "抗检测提示：当前已有 ${existing_cnt} 个外部大站 REALITY。同一 IP:443 替过多无关巨头吐证书可能增加被枚举关联的风险，通常建议控制在 1~2 个。"
   fi
@@ -85,12 +89,21 @@ add_steal_reality_node() { # add_steal_reality_node <sni> [force=0|1]
     fi
   fi
 
-  local port keyset priv pub sid
-  port="$(allocate_steal_reality_port)"
+  local port keyset priv pub sid new_id
+  if declare -F allocate_node_port >/dev/null 2>&1; then
+    port="$(allocate_node_port reality-steal)"
+  else
+    port="$(allocate_steal_reality_port)"
+  fi
   keyset="$(generate_reality_keyset)"
   IFS=$'\t' read -r priv pub sid <<<"$keyset"
-  add_reality_node_record "$sni" "$port" "$priv" "$pub" "$sid"
-  ok "已登记外部大站 REALITY：$sni（回环 127.0.0.1:$port，short_id $sid）"
+  if declare -F append_node_record >/dev/null 2>&1; then
+    new_id="$(append_node_record vless "$transport" reality-steal "$feature" "$sni" "$port" "" "$priv" "$pub" "$sid")"
+    ok "已登记外部大站 REALITY [${new_id}]：$sni（回环 127.0.0.1:$port，short_id $sid）"
+  else
+    add_reality_node_record "$sni" "$port" "$priv" "$pub" "$sid"
+    ok "已登记外部大站 REALITY：$sni（回环 127.0.0.1:$port，short_id $sid）"
+  fi
   return 0
 }
 
@@ -114,7 +127,11 @@ maybe_run_sni_test() {
 
   section "可选工作流：多 REALITY 外部大站优选（SNI-TLS-test）"
   local cur_cnt
-  cur_cnt="$(realities_enabled_count)"
+  if declare -F nodes_steal_count >/dev/null 2>&1; then
+    cur_cnt="$(nodes_steal_count)"
+  else
+    cur_cnt="$(realities_enabled_count)"
+  fi
   log "单 443 端口支持「自偷 REALITY + 1~2 个外部优选大站 REALITY」共存（Nginx stream 按 SNI 无损分流）。"
   if (( cur_cnt > 0 )); then
     log "当前已配置 ${cur_cnt} 个外部大站 REALITY（可在部署后用 “${CLI_NAME} reality list” 管理）。"

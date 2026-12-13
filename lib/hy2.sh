@@ -169,7 +169,13 @@ EOF
 
 # 按 ENABLE_HY2 同步 Hysteria2 服务状态（启用则安装配置启动，关闭则停用）
 apply_hy2_service() {
-  if [[ ${ENABLE_HY2:-0} != 1 ]]; then
+  local want_hy2=0
+  if declare -F nodes_has_hy2 >/dev/null 2>&1 && [[ -s ${NODES_FILE:-} ]]; then
+    nodes_has_hy2 && want_hy2=1
+  elif [[ ${ENABLE_HY2:-0} == 1 ]]; then
+    want_hy2=1
+  fi
+  if (( ! want_hy2 )); then
     if systemctl is-active --quiet hysteria-server 2>/dev/null; then
       systemctl disable --now hysteria-server >/dev/null 2>&1 || true
       ok "Hysteria2 已按配置停用"

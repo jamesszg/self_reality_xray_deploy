@@ -51,7 +51,9 @@ self_reality_xray_deploy.run —— 自建 REALITY + Xray + 伪装站单文件�
   bash self_reality_xray_deploy.run                        交互式一键部署（默认）
   bash self_reality_xray_deploy.run --yes                  非交互部署（读环境变量/已保存配置）
   DOMAIN=example.com bash self_reality_xray_deploy.run --yes
-  bash self_reality_xray_deploy.run status                 查看服务、端口、BBR、协议栈与证书状态
+  bash self_reality_xray_deploy.run status                 查看服务、端口、BBR、节点清单与证书状态
+  bash self_reality_xray_deploy.run node <list|add|del|builder>
+                                                           添加式节点管理（快捷模板 / 协议·传输·安全·特性自由搭配）
   bash self_reality_xray_deploy.run show [用户]            打印全部协议分享链接与订阅地址（不含私钥）
   bash self_reality_xray_deploy.run qr [all|<关键词>]      打印终端二维码
   bash self_reality_xray_deploy.run export [all|uri|b64|xray|clash|singbox] [用户]
@@ -147,7 +149,7 @@ parse_command() {
     --yes | --ask | -y) BUNDLE_SCRIPT=deploy; set -- "$cmd" "$@" ;;
     verify) BUNDLE_SCRIPT=verify ;;
     uninstall | remove) BUNDLE_SCRIPT=uninstall ;;
-    status | show | links | qr | export | user | users | reality | proto | protocol | site | sub | subscription | log | logs | sni-test | sni | optimize | vps-optimize)
+    status | node | nodes | show | links | qr | export | user | users | reality | proto | protocol | site | sub | subscription | log | logs | sni-test | sni | optimize | vps-optimize)
       BUNDLE_SCRIPT=srd
       set -- "$cmd" "$@"
       ;;
