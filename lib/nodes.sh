@@ -193,6 +193,10 @@ validate_node_combo() { # validate_node_combo <proto> <transport> <security> <fe
       printf '  ✗ %s 是主域名，请改选 reality-self 而非 reality-steal。\n' "$sni" >&2
       return 1
     fi
+    if [[ -n ${CDN_DOMAIN:-} && $sni == "$CDN_DOMAIN" ]]; then
+      printf '  ✗ %s 是已绑定的 CDN 子域名，不能同时作为外部大站 reality-steal SNI。\n' "$sni" >&2
+      return 1
+    fi
     if [[ -s $NODES_FILE ]] && jq -e --arg s "$sni" '.nodes[] | select(.enabled != false and .security == "reality-steal" and ((.sni // "") | ascii_downcase) == $s)' "$NODES_FILE" >/dev/null 2>&1; then
       printf '  ✗ 外部大站 SNI %s 已在节点列表中，同一 SNI 不能重复绑定多个 REALITY 入站。\n' "$sni" >&2
       return 1
@@ -262,8 +266,16 @@ append_node_record() { # <proto> <transport> <security> <feature> [sni] [port=0]
   printf '%s\n' "$id"
 }
 
+node_match_count() { # node_match_count <id_or_sni_or_tag>
+  local key="${1:-}"
+  key="${key,,}"
+  [[ -n $key && -s $NODES_FILE ]] || { echo 0; return 0; }
+  jq -r --arg k "$key" '[.nodes[] | select(((.id // "") | ascii_downcase) == $k or ((.sni // "") | ascii_downcase) == $k or ((.tag // "") | ascii_downcase) == $k)] | length' "$NODES_FILE" 2>/dev/null || echo 0
+}
+
 remove_node_by_id() { # remove_node_by_id <id_or_sni>
-  local key="${1,,}"
+  local key="${1:-}"
+  key="${key,,}"
   ensure_nodes_file
   local tmp="$NODES_FILE.tmp.$$"
   jq --arg k "$key" '
@@ -655,10 +667,18 @@ run_interactive_node_builder() {
       1) prompt_quick_template_node || true ;;
       2) prompt_custom_combo_node || true ;;
       3)
-        prompt_input del_id "请输入要删除的节点 ID（如 n1）或 SNI："
+        prompt_input del_id "请输入要删除的节点 ID（推荐，如 n1）或外部大站 SNI："
         if [[ -n $del_id ]]; then
-          remove_node_by_id "$del_id"
-          ok "已移除 $del_id"
+          local mcnt
+          mcnt="$(node_match_count "$del_id")"
+          if (( mcnt == 0 )); then
+            warn "未找到匹配 “$del_id” 的节点，请对照上方列表中的 ID 输入。"
+          elif (( mcnt > 1 )) && [[ ${del_id,,} != n[0-9]* ]]; then
+            warn "“$del_id” 同时匹配了 ${mcnt} 个节点，为防误删请改用精确节点 ID（如 n1 / n2）。"
+          else
+            remove_node_by_id "$del_id"
+            ok "已移除节点 $del_id"
+          fi
         fi
         ;;
       4)

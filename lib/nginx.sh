@@ -345,7 +345,13 @@ stage_nginx_ssl_conf() {
 # 生成 127.0.0.1:8080 内部纯 HTTP 伪装站（仅在启用 Hysteria2 时启用，避免与 8443 proxy_protocol 冲突）
 stage_nginx_internal_http_conf() {
   local enabled="/etc/nginx/sites-enabled/$(basename "$NGINX_INTERNAL_HTTP_CONF")"
-  if [[ ${ENABLE_HY2:-0} != 1 ]]; then
+  local want_hy2=0
+  if declare -F nodes_has_hy2 >/dev/null 2>&1 && [[ -s ${NODES_FILE:-} ]]; then
+    nodes_has_hy2 && want_hy2=1
+  elif [[ ${ENABLE_HY2:-0} == 1 ]]; then
+    want_hy2=1
+  fi
+  if (( ! want_hy2 )); then
     if [[ -e $NGINX_INTERNAL_HTTP_CONF || -L $enabled ]]; then
       rm -f "$enabled" "$NGINX_INTERNAL_HTTP_CONF"
       return 0
@@ -372,7 +378,7 @@ EOF
 # 生成 Nginx stream SNI 分流配置（按 nodes.json 中所有 REALITY 节点 + 主/CDN 域名动态构建）
 render_nginx_stream_conf() { # render_nginx_stream_conf <输出文件>
   local dest=$1
-  local nginx_target domain_mapped=0
+  local nginx_target domain_mapped=0 cdn_mapped=0
   case $NGINX_LISTEN in
     0.0.0.0) nginx_target="127.0.0.1:$NGINX_PORT" ;;
     ::) nginx_target="[::1]:$NGINX_PORT" ;;
@@ -395,12 +401,13 @@ EOF
         [[ -n $sni && -n $port && $port != 0 ]] || continue
         printf '        %s  127.0.0.1:%s;\n' "$sni" "$port"
         [[ ${sni,,} == "$DOMAIN" ]] && domain_mapped=1
+        [[ -n ${CDN_DOMAIN:-} && ${sni,,} == "$CDN_DOMAIN" ]] && cdn_mapped=1
       done < <(jq -r '.nodes[] | select(.enabled != false and (.security == "reality-self" or .security == "reality-steal")) | [(.sni // ""), ((.port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
     fi
     if (( ! domain_mapped )); then
       printf '        %s  %s;\n' "$DOMAIN" "$nginx_target"
     fi
-    if [[ -n ${CDN_DOMAIN:-} ]]; then
+    if [[ -n ${CDN_DOMAIN:-} ]] && (( ! cdn_mapped )); then
       printf '        %s  %s;\n' "$CDN_DOMAIN" "$nginx_target"
     fi
     cat <<EOF

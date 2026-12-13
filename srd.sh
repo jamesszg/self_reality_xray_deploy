@@ -209,9 +209,11 @@ cmd_node() {
     del | rm | remove)
       local key="${1:-}"
       [[ -n $key ]] || die "用法：${CLI_NAME} node del <节点ID（如 n2）| SNI | Tag>"
-      local k_low="${key,,}"
-      if ! jq -e --arg k "$k_low" '.nodes[] | select(((.id // "") | ascii_downcase) == $k or ((.sni // "") | ascii_downcase) == $k or ((.tag // "") | ascii_downcase) == $k)' "$NODES_FILE" >/dev/null 2>&1; then
-        die "未找到匹配 “$key” 的节点（运行 ${CLI_NAME} node list 查看 ID）"
+      local k_low="${key,,}" mcnt
+      mcnt="$(node_match_count "$k_low")"
+      (( mcnt > 0 )) || die "未找到匹配 “$key” 的节点（运行 ${CLI_NAME} node list 查看 ID）"
+      if (( mcnt > 1 )) && [[ $k_low != n[0-9]* ]]; then
+        die "“$key” 同时匹配了 ${mcnt} 个节点，为防误删请使用精确节点 ID（运行 ${CLI_NAME} node list 查看）"
       fi
       local remain
       remain="$(jq -r --arg k "$k_low" '[.nodes[] | select(.enabled != false and ((.id // "") | ascii_downcase) != $k and ((.sni // "") | ascii_downcase) != $k and ((.tag // "") | ascii_downcase) != $k)] | length' "$NODES_FILE")"
@@ -271,7 +273,8 @@ cmd_export() {
       nf="$(ls "$out_dir"/xray-client-"${fmt}"-*.json 2>/dev/null | head -n 1 || true)"
       if [[ -n $nf && -f $nf ]]; then
         cat "$nf"
-      elif [[ $fmt == n1 && -f $out_dir/xray-client.json ]]; then
+      elif [[ -f $out_dir/xray-client.json && -s $NODES_FILE ]] \
+        && jq -e --arg id "$fmt" '.nodes[] | select(.enabled != false and .id == $id and .security == "reality-self")' "$NODES_FILE" >/dev/null 2>&1; then
         cat "$out_dir/xray-client.json"
       else
         die "未找到节点 ${fmt} 对应的 Xray 客户端配置"
