@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# local/test-prompt.sh -- 在不部署的情况下本地演练 lib/settings.sh 的交互流程（答案从 stdin 读入）。
-#   bash local/test-prompt.sh full  <<'IN' ... IN
-#   bash local/test-prompt.sh reuse <<'IN' ... IN
+# local/test-prompt.sh -- 在不部署的情况下本地演练 Phase 3 交互式向导（答案从 stdin 读入）。
 set -Eeuo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 _own_state=0
@@ -23,6 +21,6 @@ case "${1:-full}" in
 esac
 INTERACTIVE=1
 prompt_settings
-printf 'RESULT domain=%s xray_port=%s nginx_port=%s fp=%s ver=[%s] max_time_diff=%s bt=%s strat=%s webroot=%s user=%s\n' \
-  "$DOMAIN" "$XRAY_PORT" "$NGINX_PORT" "$XRAY_FINGERPRINT" "$XRAY_VERSION" \
-  "$MAX_TIME_DIFF" "$BLOCK_BITTORRENT" "$OUTBOUND_DOMAIN_STRATEGY" "$WEBROOT" "$XRAY_USER"
+printf 'RESULT domain=%s cdn=%s port=%s self=%s hy2=%s xhttp=%s ws=%s trojan=%s pq=%s site=%s proxy=%s sub=%s bt=%s\n' \
+  "$DOMAIN" "${CDN_DOMAIN:-none}" "$XRAY_PORT" "$ENABLE_REALITY_SELF" "$ENABLE_HY2" "$ENABLE_XHTTP" \
+  "$WS_MODE" "$ENABLE_TROJAN" "$PQ_MODE" "$SITE_MODE" "$SITE_PROXY_URL" "$ENABLE_SUB" "$BLOCK_BITTORRENT"

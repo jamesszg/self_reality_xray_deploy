@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lib/state.sh -- 状态文件管理（users.json / realities.json）、旧版平滑迁移、配置快照与失败自动回滚。
+# lib/state.sh -- 状态管理（users.json / realities.json / pq-keys.json）、旧版平滑迁移、快照与失败自动回滚。
 # 依赖：config.sh, lib/common.sh
 
 LAST_SNAPSHOT_DIR=''
@@ -11,8 +11,36 @@ ensure_state_dirs() {
   done
 }
 
-# 若首次从旧版 /root/reality-deploy 升级到 /root/self_reality_xray_deploy，
-# 自动将旧 settings.env 迁移至 $STATE_DIR/settings.env，保证平滑升级不丢参数。
+# 生成高熵随机 URL 安全字符串（用于路径、密码、订阅 Token）
+gen_random_token() { # gen_random_token [字节数，默认 16 → 32 位十六进制]
+  openssl rand -hex "${1:-16}"
+}
+
+# 确保已启用协议对应的隐藏路径与订阅 Token 已生成并持久化
+ensure_protocol_tokens() {
+  local changed=0
+  if [[ $ENABLE_XHTTP == 1 && -z $XHTTP_PATH ]]; then
+    XHTTP_PATH="/xh-$(gen_random_token 8)"
+    changed=1
+  fi
+  if [[ $WS_MODE != none && -z $WS_PATH ]]; then
+    WS_PATH="/ws-$(gen_random_token 8)"
+    changed=1
+  fi
+  if [[ $ENABLE_TROJAN == 1 && -z $TROJAN_PATH ]]; then
+    TROJAN_PATH="/tj-$(gen_random_token 8)"
+    changed=1
+  fi
+  if [[ $ENABLE_SUB == 1 && -z $SUB_TOKEN ]]; then
+    SUB_TOKEN="$(gen_random_token 16)"
+    changed=1
+  fi
+  if (( changed )) && declare -F save_settings >/dev/null 2>&1; then
+    save_settings
+  fi
+}
+
+# 旧版 /root/reality-deploy 配置自动迁移
 migrate_legacy_state() {
   ensure_state_dirs
   if [[ ! -s $SETTINGS_FILE ]]; then
@@ -30,30 +58,80 @@ migrate_legacy_state() {
   fi
 }
 
-# 将当前主凭据同步写入结构化状态文件 $USERS_FILE
+# ---- 多用户状态管理（$USERS_FILE） -----------------------------------------
+# 同步主凭据到 users.json，同时为每个缺少 password 的用户补全高熵密码（供 Hysteria2 / Trojan 共用）
 sync_users_state() {
   ensure_state_dirs
   [[ -n ${UUID:-} && -n ${SHORT_ID:-} ]] || return 0
   command -v jq >/dev/null 2>&1 || return 0
 
+  local default_pass
+  default_pass="$(gen_random_token 12)"
   local tmp="$USERS_FILE.tmp.$$"
   if [[ -s $USERS_FILE ]] && jq -e '.users | type == "array"' "$USERS_FILE" >/dev/null 2>&1; then
-    jq --arg uuid "$UUID" --arg sid "$SHORT_ID" '
+    jq --arg uuid "$UUID" --arg sid "$SHORT_ID" --arg pass "$default_pass" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+      .version = 3 |
       if (.users | map(select(.name == "default")) | length) > 0 then
-        .users |= map(if .name == "default" then .uuid = $uuid | .short_id = $sid else . end)
+        .users |= map(
+          if .name == "default" then
+            .uuid = $uuid | .short_id = $sid | .password = (if (.password // "") != "" then .password else $pass end)
+          else
+            .password = (if (.password // "") != "" then .password else $pass end)
+          end
+        )
       else
-        .users = [{"name": "default", "uuid": $uuid, "short_id": $sid}] + .users
+        .users = [{"name": "default", "uuid": $uuid, "short_id": $sid, "password": $pass, "created_at": $now}] + .users
       end
     ' "$USERS_FILE" >"$tmp"
   else
-    jq -n --arg uuid "$UUID" --arg sid "$SHORT_ID" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{
-      version: 2,
+    jq -n --arg uuid "$UUID" --arg sid "$SHORT_ID" --arg pass "$default_pass" --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{
+      version: 3,
       created_at: $created,
       users: [
-        { name: "default", uuid: $uuid, short_id: $sid }
+        { name: "default", uuid: $uuid, short_id: $sid, password: $pass, created_at: $created }
       ]
     }' >"$tmp"
   fi
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$USERS_FILE"
+}
+
+users_count() {
+  [[ -s $USERS_FILE ]] || { echo 0; return 0; }
+  jq -r '.users | length' "$USERS_FILE" 2>/dev/null || echo 0
+}
+
+user_exists() { # user_exists <用户名>
+  local name=$1
+  [[ -s $USERS_FILE ]] || return 1
+  jq -e --arg n "$name" '.users[] | select(.name == $n)' "$USERS_FILE" >/dev/null 2>&1
+}
+
+# 读取指定用户的凭据（TAB 分隔：name\tuuid\tshort_id\tpassword）
+get_user_record() { # get_user_record <用户名>
+  local name="${1:-default}"
+  if [[ -s $USERS_FILE ]] && command -v jq >/dev/null 2>&1; then
+    jq -r --arg n "$name" '.users[] | select(.name == $n) | [.name, .uuid, .short_id, (.password // "")] | @tsv' "$USERS_FILE" 2>/dev/null | head -n 1
+  elif [[ $name == default ]]; then
+    printf 'default\t%s\t%s\t\n' "${UUID:-}" "${SHORT_ID:-}"
+  fi
+}
+
+add_user_record() { # add_user_record <用户名> <uuid> <short_id> <password>
+  local name=$1 u=$2 sid=$3 pass=$4
+  ensure_state_dirs
+  local tmp="$USERS_FILE.tmp.$$"
+  jq --arg n "$name" --arg u "$u" --arg s "$sid" --arg p "$pass" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+    .users += [{ name: $n, uuid: $u, short_id: $s, password: $p, created_at: $now }]
+  ' "$USERS_FILE" >"$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$USERS_FILE"
+}
+
+remove_user_record() { # remove_user_record <用户名>
+  local name=$1
+  local tmp="$USERS_FILE.tmp.$$"
+  jq --arg n "$name" '.users |= map(select(.name != $n))' "$USERS_FILE" >"$tmp"
   chmod 600 "$tmp"
   mv -f "$tmp" "$USERS_FILE"
 }
@@ -69,26 +147,25 @@ ensure_realities_file() {
   fi
 }
 
-# 已启用的外部 REALITY 节点数量
 realities_enabled_count() {
   [[ -s $REALITIES_FILE ]] || { echo 0; return 0; }
   jq -r '[.nodes[] | select(.enabled != false)] | length' "$REALITIES_FILE" 2>/dev/null || echo 0
 }
 
-# 检查指定 SNI 是否已在 realities.json 中存在（返回 0 表示存在）
 reality_sni_exists() { # reality_sni_exists <sni>
   local sni="${1,,}"
   [[ -s $REALITIES_FILE ]] || return 1
   jq -e --arg sni "$sni" '.nodes[] | select((.sni | ascii_downcase) == $sni)' "$REALITIES_FILE" >/dev/null 2>&1
 }
 
-# 分配一个尚未被占用的回环端口（>= XRAY_STEAL_PORT_START）
+# 分配尚未占用的回环端口（跳过所有固定保留端口）
 allocate_steal_reality_port() {
   ensure_realities_file
   local p=$XRAY_STEAL_PORT_START used
   used="$(jq -r '.nodes[].port // empty' "$REALITIES_FILE" 2>/dev/null || true)"
   while :; do
-    if (( p != XRAY_PORT && p != NGINX_PORT && p != XRAY_SELF_PORT && p != 80 )) \
+    if (( p != XRAY_PORT && p != NGINX_PORT && p != XRAY_SELF_PORT && p != 80 \
+        && p != XRAY_XHTTP_PORT && p != XRAY_WS_PORT && p != XRAY_TROJAN_PORT && p != NGINX_INTERNAL_HTTP_PORT )) \
       && ! grep -qx "$p" <<<"$used" \
       && [[ -z $(ss -Hltn "sport = :$p" 2>/dev/null || true) ]]; then
       printf '%s\n' "$p"
@@ -99,12 +176,10 @@ allocate_steal_reality_port() {
   done
 }
 
-# 将域名转为安全标签片段（例如 www.nvidia.com → www-nvidia-com）
 sni_to_slug() {
   printf '%s' "${1,,}" | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
 }
 
-# 向 realities.json 新增一条外部大站 REALITY 节点记录
 add_reality_node_record() { # add_reality_node_record <sni> <port> <priv> <pub> <sid>
   local sni="${1,,}" port=$2 priv=$3 pub=$4 sid=$5
   local tag="reality-steal-$(sni_to_slug "$sni")"
@@ -130,7 +205,6 @@ add_reality_node_record() { # add_reality_node_record <sni> <port> <priv> <pub> 
   mv -f "$tmp" "$REALITIES_FILE"
 }
 
-# 从 realities.json 删除指定 SNI 的外部 REALITY 节点
 remove_reality_node_record() { # remove_reality_node_record <sni>
   local sni="${1,,}"
   ensure_realities_file
@@ -140,14 +214,18 @@ remove_reality_node_record() { # remove_reality_node_record <sni>
   mv -f "$tmp" "$REALITIES_FILE"
 }
 
-# 列出所有已启用外部 REALITY 节点端口（每行一个）
 list_steal_reality_ports() {
   [[ -s $REALITIES_FILE ]] || return 0
   jq -r '.nodes[] | select(.enabled != false) | .port' "$REALITIES_FILE" 2>/dev/null || true
 }
 
+# ---- 后量子密钥状态（$PQ_KEYS_FILE） ----------------------------------------
+pq_key_field() { # pq_key_field <jq_field>
+  [[ -s $PQ_KEYS_FILE ]] || return 0
+  jq -r --arg f "$1" '.[$f] // empty' "$PQ_KEYS_FILE" 2>/dev/null || true
+}
+
 # ---- 配置快照与失败自动回滚 -------------------------------------------------
-# 变更前对关键运行配置做完整快照，记录路径到 LAST_SNAPSHOT_DIR
 snapshot_before_change() { # snapshot_before_change [label]
   local label=${1:-deploy}
   local snap="$BACKUP_DIR/snapshot-${label}-$(date +%Y%m%d-%H%M%S)"
@@ -161,10 +239,14 @@ snapshot_before_change() { # snapshot_before_change [label]
     "$NGINX_MAIN_CONF" \
     "$NGINX_HTTP_CONF" \
     "$NGINX_SSL_CONF" \
+    "$NGINX_INTERNAL_HTTP_CONF" \
     "$NGINX_STREAM_CONF" \
+    "$HY2_CONF" \
+    "$HY2_UNIT" \
     "$SETTINGS_FILE" \
     "$USERS_FILE" \
-    "$REALITIES_FILE"; do
+    "$REALITIES_FILE" \
+    "$PQ_KEYS_FILE"; do
     if [[ -e $p ]]; then
       if (( ! copied )); then
         install -d -m 700 "$snap"
@@ -177,7 +259,6 @@ snapshot_before_change() { # snapshot_before_change [label]
   done
 
   if (( copied )); then
-    # 记录快照时刻 stream 软链是否存在，以便精确回滚
     if [[ -L "$NGINX_STREAM_ENABLED_DIR/$(basename "$NGINX_STREAM_CONF")" ]]; then
       echo 1 >"$snap/had_stream_link"
     else
@@ -188,7 +269,6 @@ snapshot_before_change() { # snapshot_before_change [label]
   fi
 }
 
-# 从指定快照恢复 Xray 与 Nginx 配置并重启服务（用于 443 切换或配置生效失败时的自动兜底）
 rollback_from_snapshot() { # rollback_from_snapshot <snap_dir>
   local snap="${1:-$LAST_SNAPSHOT_DIR}"
   if [[ -z $snap || ! -d $snap/fs ]]; then
@@ -202,7 +282,11 @@ rollback_from_snapshot() { # rollback_from_snapshot <snap_dir>
     "$NGINX_MAIN_CONF" \
     "$NGINX_HTTP_CONF" \
     "$NGINX_SSL_CONF" \
+    "$NGINX_INTERNAL_HTTP_CONF" \
     "$NGINX_STREAM_CONF" \
+    "$HY2_CONF" \
+    "$SETTINGS_FILE" \
+    "$USERS_FILE" \
     "$REALITIES_FILE"; do
     rel="${p#/}"
     if [[ -e "$snap/fs/$rel" ]]; then
@@ -217,17 +301,18 @@ rollback_from_snapshot() { # rollback_from_snapshot <snap_dir>
     rm -f "$NGINX_STREAM_ENABLED_DIR/$(basename "$NGINX_STREAM_CONF")" "$NGINX_STREAM_CONF"
   fi
 
-  # 先让 nginx 释放或恢复监听，再按快照恢复 xray
   if command -v nginx >/dev/null 2>&1 && nginx -t -q 2>/dev/null; then
     systemctl reload-or-restart nginx >/dev/null 2>&1 || true
   fi
   if [[ -f $XRAY_CONF_DIR/config.json ]]; then
     systemctl restart xray >/dev/null 2>&1 || true
   fi
+  if [[ -f $HY2_CONF ]] && systemctl list-unit-files hysteria-server.service >/dev/null 2>&1; then
+    systemctl restart hysteria-server >/dev/null 2>&1 || true
+  fi
   warn "自动回滚完成，已尽量恢复至变更前状态。"
 }
 
-# 解析出站域名策略：auto 时无公网 IPv6 自动选 UseIPv4，否则 AsIs
 resolve_outbound_domain_strategy() {
   case "${OUTBOUND_DOMAIN_STRATEGY:-auto}" in
     UseIPv4 | UseIPv6 | AsIs | ForceIP | ForceIPv4 | ForceIPv6)

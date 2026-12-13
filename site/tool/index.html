@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DevTools · 轻量开发者离线工具箱</title>
+  <meta name="description" content="纯浏览器端离线运行的常用开发者工具：JSON 格式化、Base64、URL 编解码、时间戳转换与 UUID 生成。">
+  <style>
+    :root { --bg:#f7f8fa; --card:#ffffff; --fg:#181c24; --muted:#5f6b7c; --border:#e2e6ef; --accent:#2563eb; --accent-fg:#fff; --code:#f1f4f9; }
+    [data-theme="dark"] { --bg:#0f131a; --card:#161b24; --fg:#e8edf5; --muted:#8f9bb0; --border:#273041; --accent:#4f83ff; --accent-fg:#fff; --code:#1d2432; }
+    * { box-sizing:border-box; }
+    body { margin:0; font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); }
+    header { border-bottom:1px solid var(--border); background:var(--card); position:sticky; top:0; z-index:10; }
+    .wrap { max-width:960px; margin:0 auto; padding:0 20px; }
+    .head { display:flex; align-items:center; justify-content:space-between; height:58px; }
+    .brand { font-weight:700; font-size:17px; display:flex; align-items:center; gap:8px; }
+    .dot { width:10px; height:10px; border-radius:50%; background:var(--accent); display:inline-block; }
+    .tabs { display:flex; gap:8px; flex-wrap:wrap; margin:20px 0 16px; }
+    .tab, button { border:1px solid var(--border); background:var(--card); color:var(--fg); padding:7px 14px; border-radius:8px; cursor:pointer; font:inherit; }
+    .tab.active, button.primary { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); }
+    .panel { display:none; background:var(--card); border:1px solid var(--border); border-radius:12px; padding:20px; }
+    .panel.active { display:block; }
+    textarea, input[type="text"] { width:100%; font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:var(--code); color:var(--fg); border:1px solid var(--border); border-radius:8px; padding:10px 12px; }
+    textarea { min-height:160px; resize:vertical; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; margin:12px 0; align-items:center; }
+    .msg { color:var(--muted); font-size:13px; }
+    footer { text-align:center; padding:28px 0; color:var(--muted); font-size:13px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap head">
+      <div class="brand"><span class="dot"></span><span id="site-brand">DevTools</span></div>
+      <button type="button" id="theme-btn">切换深浅色</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="json">JSON 格式化</button>
+      <button class="tab" data-tab="b64">Base64</button>
+      <button class="tab" data-tab="url">URL 编解码</button>
+      <button class="tab" data-tab="time">Unix 时间戳</button>
+      <button class="tab" data-tab="uuid">UUID / 密钥</button>
+    </div>
+
+    <section class="panel active" id="p-json">
+      <textarea id="json-in" placeholder='粘贴 JSON 字符串，例如 {"hello":"world","items":[1,2,3]}'></textarea>
+      <div class="row">
+        <button class="primary" onclick="fmtJson(2)">美化（2 空格）</button>
+        <button onclick="fmtJson(0)">压缩单行</button>
+        <button onclick="copyEl('json-in')">复制结果</button>
+        <span class="msg" id="json-msg"></span>
+      </div>
+    </section>
+
+    <section class="panel" id="p-b64">
+      <textarea id="b64-in" placeholder="输入原文或 Base64 字符串"></textarea>
+      <div class="row">
+        <button class="primary" onclick="doB64(true)">UTF-8 编码</button>
+        <button onclick="doB64(false)">解码为 UTF-8</button>
+        <button onclick="copyEl('b64-out')">复制输出</button>
+      </div>
+      <textarea id="b64-out" readonly placeholder="输出结果"></textarea>
+    </section>
+
+    <section class="panel" id="p-url">
+      <textarea id="url-in" placeholder="输入 URL 或查询参数"></textarea>
+      <div class="row">
+        <button class="primary" onclick="doUrl(true)">URL 编码</button>
+        <button onclick="doUrl(false)">URL 解码</button>
+        <button onclick="copyEl('url-out')">复制输出</button>
+      </div>
+      <textarea id="url-out" readonly placeholder="输出结果"></textarea>
+    </section>
+
+    <section class="panel" id="p-time">
+      <div class="row">
+        <input type="text" id="ts-in" placeholder="输入秒/毫秒时间戳，或留空点“当前时间”">
+      </div>
+      <div class="row">
+        <button class="primary" onclick="nowTs()">当前时间</button>
+        <button onclick="parseTs()">解析时间戳</button>
+      </div>
+      <textarea id="ts-out" readonly></textarea>
+    </section>
+
+    <section class="panel" id="p-uuid">
+      <div class="row">
+        <button class="primary" onclick="genIds()">生成 5 组 UUID v4 &amp; 随机 Token</button>
+        <button onclick="copyEl('uuid-out')">复制全部</button>
+      </div>
+      <textarea id="uuid-out" readonly></textarea>
+    </section>
+  </main>
+
+  <footer>
+    <span id="site-foot">纯本地浏览器计算 · 零数据上传</span>
+  </footer>
+
+  <script>
+    (function () {
+      var h = (location.hostname || 'devtools').split('.')[0];
+      var brand = h ? (h.charAt(0).toUpperCase() + h.slice(1) + ' Tools') : 'DevTools';
+      document.title = brand + ' · 开发者工具箱';
+      document.getElementById('site-brand').textContent = brand;
+      document.getElementById('site-foot').textContent = '© ' + new Date().getFullYear() + ' ' + brand + ' · 纯浏览器端本地计算，不上传任何输入';
+
+      var root = document.documentElement;
+      var saved = localStorage.getItem('dt-theme');
+      root.dataset.theme = saved || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      document.getElementById('theme-btn').onclick = function () {
+        root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+        localStorage.setItem('dt-theme', root.dataset.theme);
+      };
+
+      document.querySelectorAll('.tab').forEach(function (btn) {
+        btn.onclick = function () {
+          document.querySelectorAll('.tab,.panel').forEach(function (el) { el.classList.remove('active'); });
+          btn.classList.add('active');
+          document.getElementById('p-' + btn.dataset.tab).classList.add('active');
+        };
+      });
+    })();
+
+    function copyEl(id) {
+      var el = document.getElementById(id);
+      if (!el.value) return;
+      navigator.clipboard && navigator.clipboard.writeText(el.value);
+    }
+    function fmtJson(indent) {
+      var el = document.getElementById('json-in'), msg = document.getElementById('json-msg');
+      try {
+        el.value = JSON.stringify(JSON.parse(el.value), null, indent);
+        msg.textContent = 'JSON 格式有效';
+      } catch (e) { msg.textContent = '解析错误：' + e.message; }
+    }
+    function doB64(enc) {
+      var v = document.getElementById('b64-in').value, out = document.getElementById('b64-out');
+      try {
+        out.value = enc ? btoa(unescape(encodeURIComponent(v))) : decodeURIComponent(escape(atob(v.trim())));
+      } catch (e) { out.value = '错误：' + e.message; }
+    }
+    function doUrl(enc) {
+      var v = document.getElementById('url-in').value, out = document.getElementById('url-out');
+      try { out.value = enc ? encodeURIComponent(v) : decodeURIComponent(v); } catch (e) { out.value = '错误：' + e.message; }
+    }
+    function nowTs() {
+      var d = new Date();
+      document.getElementById('ts-in').value = Math.floor(d.getTime() / 1000);
+      parseTs();
+    }
+    function parseTs() {
+      var raw = document.getElementById('ts-in').value.trim();
+      var n = Number(raw);
+      if (!raw || isNaN(n)) return;
+      var ms = raw.length >= 13 ? n : n * 1000;
+      var d = new Date(ms);
+      document.getElementById('ts-out').value = '秒级: ' + Math.floor(ms/1000) + '\n毫秒: ' + ms + '\nUTC : ' + d.toISOString() + '\n本地: ' + d.toLocaleString();
+    }
+    function genIds() {
+      var lines = [];
+      for (var i = 0; i < 5; i++) {
+        var bytes = new Uint8Array(16);
+        crypto.getRandomValues(bytes);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        var hex = Array.from(bytes, function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+        var uuid = hex.slice(0,8)+'-'+hex.slice(8,12)+'-'+hex.slice(12,16)+'-'+hex.slice(16,20)+'-'+hex.slice(20);
+        lines.push('UUID  : ' + uuid);
+      }
+      var tok = new Uint8Array(24);
+      crypto.getRandomValues(tok);
+      lines.push('Token : ' + Array.from(tok, function (b) { return b.toString(16).padStart(2, '0'); }).join(''));
+      document.getElementById('uuid-out').value = lines.join('\n');
+    }
+    nowTs();
+    genIds();
+  </script>
+</body>
+</html>

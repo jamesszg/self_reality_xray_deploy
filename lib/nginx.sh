@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# lib/nginx.sh -- Nginx HTTP(80)、HTTPS 伪装站(8443 proxy_protocol) 与 stream SNI 分流(443) 管理。
-# 依赖：config.sh, lib/common.sh, lib/state.sh
+# lib/nginx.sh -- Nginx HTTP(80)、HTTPS(8443 proxy_protocol + 多协议反代 + 伪装站 + 静态订阅)、
+# 内部 HTTP(8080 供 Hysteria2 伪装) 与 stream SNI 分流(443) 统一管理。
+# 依赖：config.sh, lib/common.sh, lib/state.sh, lib/site.sh
 
-# 检查 Nginx 是否支持 stream 与 ssl_preread 模块
 nginx_has_stream_support() {
   local v
   v="$(nginx -V 2>&1 || true)"
@@ -13,7 +13,6 @@ nginx_has_stream_support() {
   return 0
 }
 
-# 把虚拟主机写入 sites-available 并启用。返回 1（无变化）或 0（需要 reload）。
 enable_vhost() { # enable_vhost <渲染后的文件> <sites-available 路径>
   local enabled="/etc/nginx/sites-enabled/$(basename "$2")"
   if same_content "$1" "$2" && [[ -L $enabled ]]; then return 1; fi
@@ -29,7 +28,6 @@ reload_nginx() {
   if systemctl is-active --quiet nginx; then systemctl reload nginx; else systemctl restart nginx; fi
 }
 
-# 幂等向 /etc/nginx/nginx.conf 末尾注入 stream 配置加载块（改前备份）
 ensure_nginx_stream_include() {
   nginx_has_stream_support || die "当前 nginx 未启用 stream / ssl_preread 模块（请确认已安装 libnginx-mod-stream）"
   install -d -m 755 "$NGINX_STREAM_AVAIL_DIR" "$NGINX_STREAM_ENABLED_DIR"
@@ -38,7 +36,6 @@ ensure_nginx_stream_include() {
     return 0
   fi
 
-  # 检测是否存在其他未受管的顶级 stream { } 块（Nginx 不允许重复定义两个 stream 块）
   if awk '/^[[:space:]]*stream[[:space:]]*\{/ { found=1 } END { exit !found }' "$NGINX_MAIN_CONF" 2>/dev/null; then
     die "检测到 $NGINX_MAIN_CONF 中已存在自定义 stream { } 块，为避免冲突已中止。请手动合并后重试。"
   fi
@@ -55,9 +52,9 @@ ensure_nginx_stream_include() {
   ok "已在 $NGINX_MAIN_CONF 中启用 stream 配置目录（$NGINX_STREAM_ENABLED_DIR）"
 }
 
-# 卸载时从 /etc/nginx/nginx.conf 清理本工程注入的 stream 加载块
 remove_nginx_stream_config() {
   rm -f "$NGINX_STREAM_ENABLED_DIR/$(basename "$NGINX_STREAM_CONF")" "$NGINX_STREAM_CONF"
+  rm -f "/etc/nginx/sites-enabled/$(basename "$NGINX_INTERNAL_HTTP_CONF")" "$NGINX_INTERNAL_HTTP_CONF"
   if [[ -f $NGINX_MAIN_CONF ]] && grep -Fq "$NGINX_STREAM_BEGIN" "$NGINX_MAIN_CONF" 2>/dev/null; then
     local tmp="${NGINX_MAIN_CONF}.tmp.$$"
     awk -v b="$NGINX_STREAM_BEGIN" -v e="$NGINX_STREAM_END" '
@@ -70,18 +67,58 @@ remove_nginx_stream_config() {
   fi
 }
 
-# 80 端口就绪：裸 IP / 未知 Host 直接 444，仅主域名响应 ACME 验证与固定跳转 HTTPS。
+# 生成 80 端口虚拟主机（裸 IP/未知 Host 444；主域名 + 可选 CDN 子域名分别做 ACME 验证与固定跳转）
+render_nginx_http_conf() { # render_nginx_http_conf <输出文件>
+  local dest=$1
+  local has_v6=0
+  [[ -f /proc/net/if_inet6 ]] && has_v6=1
+
+  {
+    cat <<'EOF'
+# Managed by self_reality_xray_deploy -- HTTP (port 80).
+# 裸 IP 或未知 Host 一律静默断开（return 444），彻底消除开放重定向。
+
+server {
+EOF
+    (( has_v6 )) && printf '    listen [::]:80 default_server;\n'
+    cat <<'EOF'
+    listen 80 default_server;
+    server_name _;
+    server_tokens off;
+    return 444;
+}
+EOF
+    local dom
+    for dom in "$DOMAIN" ${CDN_DOMAIN:+"$CDN_DOMAIN"}; do
+      [[ -n $dom ]] || continue
+      cat <<EOF
+
+server {
+EOF
+      (( has_v6 )) && printf '    listen [::]:80;\n'
+      cat <<EOF
+    listen 80;
+    server_name ${dom};
+    server_tokens off;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root ${WEBROOT};
+        default_type text/plain;
+        try_files \$uri =404;
+    }
+
+    location / {
+        return 301 https://${dom}${HTTPS_PORT_SUFFIX}\$request_uri;
+    }
+}
+EOF
+    done
+  } >"$dest"
+}
+
 configure_nginx_http() {
-  local ipv6_def='# （本内核未启用 IPv6）'
-  local ipv6_dom='# （本内核未启用 IPv6）'
-  if [[ -f /proc/net/if_inet6 ]]; then
-    ipv6_def='    listen [::]:80 default_server;'
-    ipv6_dom='    listen [::]:80;'
-  fi
   rm -f "$NGINX_DEFAULT_SITE"
-  render "$HERE/templates/nginx-http.conf" "$WORK_DIR/nginx-http.conf" \
-    "IPV6_LISTEN_DEFAULT=$ipv6_def" "IPV6_LISTEN=$ipv6_dom" \
-    "DOMAIN=$DOMAIN" "WEBROOT=$WEBROOT" "HTTPS_PORT_SUFFIX=$HTTPS_PORT_SUFFIX"
+  render_nginx_http_conf "$WORK_DIR/nginx-http.conf"
   if enable_vhost "$WORK_DIR/nginx-http.conf" "$NGINX_HTTP_CONF"; then
     reload_nginx
     ok "已启用 nginx HTTP 虚拟主机（80 端口：未知 Host 444 + ACME 验证 + 固定跳转 HTTPS）"
@@ -91,45 +128,240 @@ configure_nginx_http() {
   systemctl is-active --quiet nginx || { systemctl restart nginx; ok "已重启 nginx"; }
 }
 
-# nginx >= 1.25.1 使用独立的 `http2 on;` 指令；更低版本在 listen 行启用 http2。
+# 生成伪装站核心 location 块（同时供 8443 HTTPS 与 8080 内部 HTTP 复用）
+_emit_camouflage_locations() {
+  if [[ $SITE_MODE == proxy ]]; then
+    local up_origin up_host
+    up_origin="$(url_extract_origin "$SITE_PROXY_URL")"
+    up_host="$(url_extract_host "$SITE_PROXY_URL")"
+    cat <<EOF
+    # 反代真实站点伪装（500/502/503/504 时自动降级到本地静态工具页，绝不暴露 502）
+    location / {
+        proxy_pass ${up_origin};
+        proxy_ssl_server_name on;
+        proxy_set_header Host ${up_host};
+        proxy_set_header Accept-Encoding "";
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_hide_header Strict-Transport-Security;
+        proxy_hide_header Content-Security-Policy;
+        proxy_hide_header X-Frame-Options;
+        proxy_redirect https://${up_host}/ https://\$host/;
+        proxy_redirect http://${up_host}/ https://\$host/;
+        proxy_cookie_domain ${up_host} \$host;
+        proxy_connect_timeout 8s;
+        proxy_read_timeout 20s;
+        proxy_intercept_errors on;
+        error_page 500 502 503 504 = @fallback;
+    }
+
+    location @fallback {
+        root ${WEBROOT};
+        try_files /index.html =404;
+    }
+EOF
+  else
+    cat <<EOF
+    root ${WEBROOT};
+    index index.html;
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+
+    location ~ /\.(?!well-known) {
+        access_log off;
+        log_not_found off;
+        return 404;
+    }
+
+    location ~* \.(?:css|js|mjs|svg|png|jpe?g|webp|avif|gif|ico|webmanifest|woff2?|txt|xml)\$ {
+        expires 7d;
+        try_files \$uri =404;
+    }
+
+    error_page 404 /404.html;
+EOF
+  fi
+}
+
 nginx_http2_directives() {
   local version style
   version="$(nginx -v 2>&1 | sed -nE 's|^[^0-9]*([0-9]+)\.([0-9]+)\.([0-9]+).*|\1 \2 \3|p')"
   read -r NGINX_MAJOR NGINX_MINOR NGINX_PATCH <<<"${version:-0 0 0}"
   if (( NGINX_MAJOR > 1 || (NGINX_MAJOR == 1 && (NGINX_MINOR > 25 || (NGINX_MINOR == 25 && NGINX_PATCH >= 1))) )); then
-    LISTEN_DEFAULT_LINE='    listen __NGINX_LISTEN__:__NGINX_PORT__ ssl proxy_protocol default_server;'
-    LISTEN_LINE='    listen __NGINX_LISTEN__:__NGINX_PORT__ ssl proxy_protocol;'
+    LISTEN_DEFAULT_LINE="    listen ${NGINX_LISTEN}:${NGINX_PORT} ssl proxy_protocol default_server;"
+    LISTEN_LINE="    listen ${NGINX_LISTEN}:${NGINX_PORT} ssl proxy_protocol;"
     HTTP2_LINE='    http2 on;'
     style='独立的 http2 指令 + proxy_protocol'
   else
-    LISTEN_DEFAULT_LINE='    listen __NGINX_LISTEN__:__NGINX_PORT__ ssl http2 proxy_protocol default_server;'
-    LISTEN_LINE='    listen __NGINX_LISTEN__:__NGINX_PORT__ ssl http2 proxy_protocol;'
+    LISTEN_DEFAULT_LINE="    listen ${NGINX_LISTEN}:${NGINX_PORT} ssl http2 proxy_protocol default_server;"
+    LISTEN_LINE="    listen ${NGINX_LISTEN}:${NGINX_PORT} ssl http2 proxy_protocol;"
     HTTP2_LINE='    # HTTP/2 在上面的 listen 行启用（nginx 低于 1.25.1）'
     style='listen 行上的 http2 + proxy_protocol（nginx 低于 1.25.1）'
   fi
   log "nginx ${version// /.}：TLS 伪装站使用$style"
 }
 
-# 生成并写入 8443 伪装站配置（返回 0 表示文件有变化，1 表示无变化；不主动 reload，由外层统一协调 443 切换）
-stage_nginx_ssl_conf() {
-  [[ -s $CERT_FULLCHAIN ]] || die "未找到证书文件 $CERT_FULLCHAIN"
-  nginx_http2_directives
+# 生成 8443 HTTPS 虚拟主机（含未知 SNI 拒握手、伪装站、XHTTP/WS/Trojan 反代与可选静态订阅）
+render_nginx_ssl_conf() { # render_nginx_ssl_conf <输出文件>
+  local dest=$1
+  local server_names="$DOMAIN"
+  [[ -n $CDN_DOMAIN ]] && server_names="$DOMAIN $CDN_DOMAIN"
 
-  local realip_line='    # http_realip_module 不可用，跳过真实 IP 还原'
-  if nginx -V 2>&1 | grep -q -- '--with-http_realip_module'; then
+  local realip_line='    # http_realip_module 不可用'
+  if command -v nginx >/dev/null 2>&1 && nginx -V 2>&1 | grep -q -- '--with-http_realip_module'; then
     realip_line='    set_real_ip_from 127.0.0.1; set_real_ip_from ::1; real_ip_header proxy_protocol;'
   fi
 
-  render "$HERE/templates/nginx-ssl.conf" "$WORK_DIR/nginx-ssl.conf" \
-    "LISTEN_DEFAULT_LINE=$LISTEN_DEFAULT_LINE" "LISTEN_LINE=$LISTEN_LINE" "HTTP2_LINE=$HTTP2_LINE" \
-    "REALIP_DIRECTIVES=$realip_line" \
-    "NGINX_LISTEN=$NGINX_LISTEN" "NGINX_PORT=$NGINX_PORT" "DOMAIN=$DOMAIN" "WEBROOT=$WEBROOT" \
-    "CERT_FULLCHAIN=$CERT_FULLCHAIN" "CERT_PRIVKEY=$CERT_PRIVKEY"
+  {
+    cat <<EOF
+# Managed by self_reality_xray_deploy -- HTTPS 伪装与多协议反代（仅监听本机回环）。
+server {
+${LISTEN_DEFAULT_LINE}
+    server_name _;
+    ssl_reject_handshake on;
+}
 
+server {
+${LISTEN_LINE}
+${HTTP2_LINE}
+    server_name ${server_names};
+${realip_line}
+    server_tokens off;
+
+    ssl_certificate     ${CERT_FULLCHAIN};
+    ssl_certificate_key ${CERT_PRIVKEY};
+    ssl_protocols TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:REALITY_SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy strict-origin-when-cross-origin always;
+
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css text/javascript application/javascript application/json application/xml image/svg+xml;
+
+EOF
+    if [[ ${ENABLE_XHTTP:-0} == 1 && -n ${XHTTP_PATH:-} ]]; then
+      cat <<EOF
+    # VLESS + XHTTP 隐藏反代路径（关闭缓冲，兼容直连与 Cloudflare CDN）
+    location ^~ ${XHTTP_PATH} {
+        client_max_body_size 0;
+        client_body_buffer_size 512k;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_set_header Connection "";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_pass http://127.0.0.1:${XRAY_XHTTP_PORT};
+    }
+
+EOF
+    fi
+
+    if [[ ${WS_MODE:-none} != none && -n ${WS_PATH:-} ]]; then
+      cat <<EOF
+    # ${WS_MODE^^} + WebSocket 隐藏反代路径（非 Upgrade 探测直接返回 404）
+    location = ${WS_PATH} {
+        if (\$http_upgrade != "websocket") { return 404; }
+        proxy_http_version 1.1;
+        proxy_redirect off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_pass http://127.0.0.1:${XRAY_WS_PORT};
+    }
+
+EOF
+    fi
+
+    if [[ ${ENABLE_TROJAN:-0} == 1 && -n ${TROJAN_PATH:-} ]]; then
+      cat <<EOF
+    # Trojan + WebSocket 隐藏反代路径（非 Upgrade 探测直接返回 404）
+    location = ${TROJAN_PATH} {
+        if (\$http_upgrade != "websocket") { return 404; }
+        proxy_http_version 1.1;
+        proxy_redirect off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_pass http://127.0.0.1:${XRAY_TROJAN_PORT};
+    }
+
+EOF
+    fi
+
+    if [[ ${ENABLE_SUB:-0} == 1 && -n ${SUB_TOKEN:-} ]]; then
+      cat <<EOF
+    # 高熵随机路径静态聚合订阅（无动态后端攻击面）
+    location ^~ /${SUB_TOKEN}/ {
+        alias ${SUB_WEB_DIR}/;
+        autoindex off;
+        default_type text/plain;
+        charset utf-8;
+        add_header Cache-Control "no-store";
+    }
+
+EOF
+    fi
+
+    _emit_camouflage_locations
+    printf '}\n'
+  } >"$dest"
+}
+
+stage_nginx_ssl_conf() {
+  [[ -s $CERT_FULLCHAIN ]] || die "未找到证书文件 $CERT_FULLCHAIN"
+  nginx_http2_directives
+  render_nginx_ssl_conf "$WORK_DIR/nginx-ssl.conf"
   enable_vhost "$WORK_DIR/nginx-ssl.conf" "$NGINX_SSL_CONF"
 }
 
-# 根据 $DOMAIN 和 $REALITIES_FILE 生成 Nginx stream SNI 分流配置（监听公网 TCP $XRAY_PORT）
+# 生成 127.0.0.1:8080 内部纯 HTTP 伪装站（仅在启用 Hysteria2 时启用，避免与 8443 proxy_protocol 冲突）
+stage_nginx_internal_http_conf() {
+  local enabled="/etc/nginx/sites-enabled/$(basename "$NGINX_INTERNAL_HTTP_CONF")"
+  if [[ ${ENABLE_HY2:-0} != 1 ]]; then
+    if [[ -e $NGINX_INTERNAL_HTTP_CONF || -L $enabled ]]; then
+      rm -f "$enabled" "$NGINX_INTERNAL_HTTP_CONF"
+      return 0
+    fi
+    return 1
+  fi
+
+  local tmp="$WORK_DIR/srd-internal-http.conf"
+  {
+    cat <<EOF
+# Managed by self_reality_xray_deploy -- 仅监听本机回环 127.0.0.1:${NGINX_INTERNAL_HTTP_PORT}，专供 Hysteria2 伪装反代使用。
+server {
+    listen 127.0.0.1:${NGINX_INTERNAL_HTTP_PORT};
+    server_name _;
+    server_tokens off;
+
+EOF
+    _emit_camouflage_locations
+    printf '}\n'
+  } >"$tmp"
+  enable_vhost "$tmp" "$NGINX_INTERNAL_HTTP_CONF"
+}
+
+# 生成 Nginx stream SNI 分流配置（监听公网 TCP $XRAY_PORT）
 render_nginx_stream_conf() { # render_nginx_stream_conf <输出文件>
   local dest=$1
   local nginx_target
@@ -143,13 +375,20 @@ render_nginx_stream_conf() { # render_nginx_stream_conf <输出文件>
   {
     cat <<EOF
 # Managed by self_reality_xray_deploy -- TCP ${XRAY_PORT} Nginx stream SNI 分流层。
-# 不解密 TLS：仅通过 ssl_preread 读取 ClientHello 明文 SNI 并透传 PROXY protocol v1。
-# 裸 IP 或未知 SNI 统一转发至 ${nginx_target} 触发 ssl_reject_handshake on（绝不吐证书）。
+# 不解密 TLS：仅读取明文 ClientHello SNI 并透传 PROXY protocol v1。
+# 裸 IP 或未知 SNI 转发至 ${nginx_target} 触发 ssl_reject_handshake on（绝不吐证书）。
 
 stream {
     map \$ssl_preread_server_name \$srd_backend {
-        ${DOMAIN}  127.0.0.1:${XRAY_SELF_PORT};
 EOF
+    if [[ ${ENABLE_REALITY_SELF:-1} == 1 ]]; then
+      printf '        %s  127.0.0.1:%s;\n' "$DOMAIN" "$XRAY_SELF_PORT"
+    else
+      printf '        %s  %s;\n' "$DOMAIN" "$nginx_target"
+    fi
+    if [[ -n ${CDN_DOMAIN:-} ]]; then
+      printf '        %s  %s;\n' "$CDN_DOMAIN" "$nginx_target"
+    fi
     if [[ -s $REALITIES_FILE ]] && command -v jq >/dev/null 2>&1; then
       while IFS=$'\t' read -r sni port; do
         [[ -n $sni && -n $port ]] || continue
@@ -193,7 +432,6 @@ EOF
   } >"$dest"
 }
 
-# 将 stream 配置写入 stream-available 并启用软链。返回 0（有变化）或 1（无变化）。
 stage_nginx_stream_conf() {
   ensure_nginx_stream_include
   local tmp="$WORK_DIR/srd-stream.conf"

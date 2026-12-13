@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# lib/xray.sh -- Xray 安装、凭据生成、jq 声明式多入站配置构建，以及 443 端口热切换与回滚编排。
+# lib/xray.sh -- Xray 安装、凭据与后量子密钥生成、jq 声明式全协议多入站配置构建，以及 443 热切换与自动回滚。
 # 依赖：config.sh, lib/common.sh, lib/state.sh, lib/nginx.sh
 
 XRAY_RESTART="${XRAY_RESTART:-0}"
@@ -16,7 +16,7 @@ xray_latest_version() {
   printf '%s\n' "${tag#v}"
 }
 
-download_xray() { # download_xray <版本号，不带前导 v>
+download_xray() {
   local ver=$1 name="Xray-linux-$XRAY_ARCH" expected
   local base="https://github.com/XTLS/Xray-core/releases/download/v$ver"
   log "下载 Xray-core v$ver（$name.zip）及官方校验值"
@@ -69,15 +69,13 @@ install_xray() {
   systemctl enable xray >/dev/null 2>&1
 }
 
-# 从 `xray x25519` 输出解析私钥/公钥（兼容各版本标签名变化）
-x25519_field() { # x25519_field <命令输出> <privatekey|publickey>
+x25519_field() {
   awk -F': *' -v want="$2" '{
     label = tolower($1); gsub(/[^a-z0-9]/, "", label)
     if (label == want || (want == "publickey" && label ~ /^password/)) { v = $2; gsub(/[\r ]/, "", v); print v; exit }
   }' <<<"$1"
 }
 
-# 生成一对新的 x25519 密钥与 8 位十六进制 short_id，输出格式：PRIV<tab>PUB<tab>SID
 generate_reality_keyset() {
   local out priv pub sid
   out="$("$XRAY_BIN" x25519 2>&1)"
@@ -90,6 +88,59 @@ generate_reality_keyset() {
   [[ $priv =~ ^[A-Za-z0-9_-]{43}$ && $pub =~ ^[A-Za-z0-9_-]{43}$ && $sid =~ ^([0-9a-fA-F]{2}){1,8}$ ]] \
     || die "无法通过 $XRAY_BIN x25519 生成有效密钥对"
   printf '%s\t%s\t%s\n' "$priv" "$pub" "$sid"
+}
+
+# 按需生成并复用后量子密钥（mldsa65 签名对 / ML-KEM-768 VLESS Encryption 对）
+ensure_pq_keys() {
+  [[ ${PQ_MODE:-none} != none ]] || return 0
+  ensure_state_dirs
+
+  local mldsa_seed mldsa_verify vless_dec vless_enc changed=0
+  mldsa_seed="$(pq_key_field mldsa65_seed)"
+  mldsa_verify="$(pq_key_field mldsa65_verify)"
+  vless_dec="$(pq_key_field vless_decryption)"
+  vless_enc="$(pq_key_field vless_encryption)"
+
+  if [[ $PQ_MODE == mldsa65 && ( -z $mldsa_seed || -z $mldsa_verify ) ]]; then
+    local out
+    out="$("$XRAY_BIN" mldsa65 2>&1)" || die "当前 Xray 版本不支持 xray mldsa65（需 Xray 25.8+）"
+    mldsa_seed="$(awk -F': *' 'tolower($1)=="seed" { gsub(/[\r ]/, "", $2); print $2; exit }' <<<"$out")"
+    mldsa_verify="$(awk -F': *' 'tolower($1)=="verify" { gsub(/[\r ]/, "", $2); print $2; exit }' <<<"$out")"
+    [[ -n $mldsa_seed && -n $mldsa_verify ]] || die "无法解析 xray mldsa65 输出"
+    changed=1
+    ok "已生成 REALITY ML-DSA-65 后量子签名密钥对 → $PQ_KEYS_FILE"
+  fi
+
+  if [[ $PQ_MODE == vlessenc && ( -z $vless_dec || -z $vless_enc ) ]]; then
+    local out
+    out="$("$XRAY_BIN" vlessenc 2>&1)" || die "当前 Xray 版本不支持 xray vlessenc（需 Xray 25.8+）"
+    # 精确提取 ML-KEM-768, Post-Quantum 段的 decryption 与 encryption
+    vless_dec="$(awk '
+      /ML-KEM-768/ { in_pq=1; next }
+      in_pq && /"decryption":/ { gsub(/^.*:[[:space:]]*"|"[[:space:],]*\r?$/, ""); print; exit }
+    ' <<<"$out")"
+    vless_enc="$(awk '
+      /ML-KEM-768/ { in_pq=1; next }
+      in_pq && /"encryption":/ { gsub(/^.*:[[:space:]]*"|"[[:space:],]*\r?$/, ""); print; exit }
+    ' <<<"$out")"
+    [[ -n $vless_dec && -n $vless_enc ]] || die "无法解析 xray vlessenc 的 ML-KEM-768 输出"
+    changed=1
+    ok "已生成 VLESS Encryption (ML-KEM-768) 后量子密钥对 → $PQ_KEYS_FILE"
+  fi
+
+  if (( changed )); then
+    local tmp="$PQ_KEYS_FILE.tmp.$$"
+    jq -n \
+      --arg ms "$mldsa_seed" --arg mv "$mldsa_verify" \
+      --arg vd "$vless_dec" --arg ve "$vless_enc" '{
+      mldsa65_seed: $ms,
+      mldsa65_verify: $mv,
+      vless_decryption: $vd,
+      vless_encryption: $ve
+    }' >"$tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$PQ_KEYS_FILE"
+  fi
 }
 
 ensure_credentials() {
@@ -142,14 +193,19 @@ EOF
   fi
   sync_users_state
   ensure_realities_file
+  ensure_protocol_tokens
+  ensure_pq_keys
 }
 
-# 使用 jq 声明式生成完整的 Xray 服务端配置：
-#   - 入站 1：reality-self（127.0.0.1:$XRAY_SELF_PORT，acceptProxyProtocol=true，xver=1 → 本机 Nginx 伪装站）
-#   - 入站 2..N：realities.json 中所有已启用外部大站（127.0.0.1:10444+，acceptProxyProtocol=true，xver=0 → 外部大站:443）
+# 使用 jq 声明式生成全协议 Xray 服务端配置：
+#   - reality-self  (127.0.0.1:$XRAY_SELF_PORT，可选 mldsa65 / vlessenc)
+#   - reality-steal (127.0.0.1:10444+，来自 realities.json)
+#   - xhttp-in      (127.0.0.1:$XRAY_XHTTP_PORT，VLESS + XHTTP)
+#   - ws-in         (127.0.0.1:$XRAY_WS_PORT，VLESS 或 VMess + WS)
+#   - trojan-ws-in  (127.0.0.1:$XRAY_TROJAN_PORT，Trojan + WS)
 build_xray_server_config() { # build_xray_server_config <输出文件>
   local dest=$1
-  local strategy nginx_target realities_json users_json
+  local strategy nginx_target realities_json users_json mldsa_seed vless_dec
 
   strategy="$(resolve_outbound_domain_strategy)"
   case $NGINX_LISTEN in
@@ -168,59 +224,86 @@ build_xray_server_config() { # build_xray_server_config <输出文件>
   if [[ -s $USERS_FILE ]] && jq -e '.users | length > 0' "$USERS_FILE" >/dev/null 2>&1; then
     users_json="$(cat "$USERS_FILE")"
   else
-    users_json="$(jq -n --arg u "$UUID" --arg s "$SHORT_ID" '{users:[{name:"default",uuid:$u,short_id:$s}]}')"
+    users_json="$(jq -n --arg u "$UUID" --arg s "$SHORT_ID" '{users:[{name:"default",uuid:$u,short_id:$s,password:""}]}')"
+  fi
+
+  mldsa_seed=''
+  vless_dec='none'
+  if [[ ${PQ_MODE:-none} == mldsa65 ]]; then
+    mldsa_seed="$(pq_key_field mldsa65_seed)"
+  elif [[ ${PQ_MODE:-none} == vlessenc ]]; then
+    vless_dec="$(pq_key_field vless_decryption)"
+    [[ -n $vless_dec ]] || vless_dec='none'
   fi
 
   jq -n \
     --arg domain "$DOMAIN" \
+    --argjson enable_self "${ENABLE_REALITY_SELF:-1}" \
     --argjson self_port "$XRAY_SELF_PORT" \
     --arg nginx_target "$nginx_target" \
     --arg priv "$PRIVATE_KEY" \
     --arg sid "$SHORT_ID" \
+    --arg mldsa_seed "$mldsa_seed" \
+    --arg vless_dec "$vless_dec" \
+    --argjson enable_xhttp "${ENABLE_XHTTP:-0}" \
+    --argjson xhttp_port "$XRAY_XHTTP_PORT" \
+    --arg xhttp_path "${XHTTP_PATH:-}" \
+    --arg ws_mode "${WS_MODE:-none}" \
+    --argjson ws_port "$XRAY_WS_PORT" \
+    --arg ws_path "${WS_PATH:-}" \
+    --argjson enable_trojan "${ENABLE_TROJAN:-0}" \
+    --argjson trojan_port "$XRAY_TROJAN_PORT" \
+    --arg trojan_path "${TROJAN_PATH:-}" \
     --argjson max_time_diff "$MAX_TIME_DIFF" \
     --argjson block_bt "$BLOCK_BITTORRENT" \
     --arg strategy "$strategy" \
     --argjson realities "$realities_json" \
     --argjson users_obj "$users_json" '
-    ($users_obj.users | map({ id: .uuid, flow: "xtls-rprx-vision" })) as $clients |
+    ($users_obj.users | map({ id: .uuid, flow: "xtls-rprx-vision", email: .name })) as $vision_clients |
+    ($users_obj.users | map({ id: .uuid, email: .name })) as $plain_vless_clients |
+    ($users_obj.users | map({ id: .uuid, alterId: 0, email: .name })) as $vmess_clients |
+    ($users_obj.users | map(select((.password // "") != "") | { password: .password, email: .name })) as $trojan_clients |
     ($users_obj.users | map(.short_id) | unique) as $self_sids |
     (
       [{ type: "field", ip: ["geoip:private"], outboundTag: "block" }]
       + (if $block_bt == 1 then [{ type: "field", protocol: ["bittorrent"], outboundTag: "block" }] else [] end)
     ) as $rules |
     (
-      [
-        {
-          tag: "reality-self",
-          listen: "127.0.0.1",
-          port: $self_port,
-          protocol: "vless",
-          settings: {
-            clients: $clients,
-            decryption: "none"
-          },
-          streamSettings: {
-            network: "raw",
-            security: "reality",
-            realitySettings: {
-              target: $nginx_target,
-              xver: 1,
-              serverNames: [$domain],
-              privateKey: $priv,
-              shortIds: (if ($self_sids | length) > 0 then $self_sids else [$sid] end),
-              maxTimeDiff: $max_time_diff
+      (
+        if $enable_self == 1 then
+          [{
+            tag: "reality-self",
+            listen: "127.0.0.1",
+            port: $self_port,
+            protocol: "vless",
+            settings: {
+              clients: $vision_clients,
+              decryption: $vless_dec
             },
-            sockopt: {
-              acceptProxyProtocol: true
+            streamSettings: {
+              network: "raw",
+              security: "reality",
+              realitySettings: (
+                {
+                  target: $nginx_target,
+                  xver: 1,
+                  serverNames: [$domain],
+                  privateKey: $priv,
+                  shortIds: (if ($self_sids | length) > 0 then $self_sids else [$sid] end),
+                  maxTimeDiff: $max_time_diff
+                }
+                + (if $mldsa_seed != "" then { mldsa65Seed: $mldsa_seed } else {} end)
+              ),
+              sockopt: { acceptProxyProtocol: true }
+            },
+            sniffing: {
+              enabled: true,
+              destOverride: ["http", "tls", "quic"],
+              routeOnly: true
             }
-          },
-          sniffing: {
-            enabled: true,
-            destOverride: ["http", "tls", "quic"],
-            routeOnly: true
-          }
-        }
-      ]
+          }]
+        else [] end
+      )
       + (
         ($realities.nodes // [])
         | map(select(.enabled != false))
@@ -230,7 +313,7 @@ build_xray_server_config() { # build_xray_server_config <输出文件>
             port: .port,
             protocol: "vless",
             settings: {
-              clients: $clients,
+              clients: $vision_clients,
               decryption: "none"
             },
             streamSettings: {
@@ -244,9 +327,7 @@ build_xray_server_config() { # build_xray_server_config <输出文件>
                 shortIds: [.short_id],
                 maxTimeDiff: $max_time_diff
               },
-              sockopt: {
-                acceptProxyProtocol: true
-              }
+              sockopt: { acceptProxyProtocol: true }
             },
             sniffing: {
               enabled: true,
@@ -254,6 +335,83 @@ build_xray_server_config() { # build_xray_server_config <输出文件>
               routeOnly: true
             }
           })
+      )
+      + (
+        if $enable_xhttp == 1 and $xhttp_path != "" then
+          [{
+            tag: "xhttp-in",
+            listen: "127.0.0.1",
+            port: $xhttp_port,
+            protocol: "vless",
+            settings: {
+              clients: $plain_vless_clients,
+              decryption: "none"
+            },
+            streamSettings: {
+              network: "xhttp",
+              security: "none",
+              xhttpSettings: {
+                path: $xhttp_path,
+                mode: "auto"
+              }
+            },
+            sniffing: {
+              enabled: true,
+              destOverride: ["http", "tls", "quic"],
+              routeOnly: true
+            }
+          }]
+        else [] end
+      )
+      + (
+        if ($ws_mode == "vless" or $ws_mode == "vmess") and $ws_path != "" then
+          [{
+            tag: "ws-in",
+            listen: "127.0.0.1",
+            port: $ws_port,
+            protocol: $ws_mode,
+            settings: (
+              if $ws_mode == "vless" then
+                { clients: $plain_vless_clients, decryption: "none" }
+              else
+                { clients: $vmess_clients }
+              end
+            ),
+            streamSettings: {
+              network: "ws",
+              security: "none",
+              wsSettings: { path: $ws_path }
+            },
+            sniffing: {
+              enabled: true,
+              destOverride: ["http", "tls", "quic"],
+              routeOnly: true
+            }
+          }]
+        else [] end
+      )
+      + (
+        if $enable_trojan == 1 and $trojan_path != "" and ($trojan_clients | length) > 0 then
+          [{
+            tag: "trojan-ws-in",
+            listen: "127.0.0.1",
+            port: $trojan_port,
+            protocol: "trojan",
+            settings: {
+              clients: $trojan_clients
+            },
+            streamSettings: {
+              network: "ws",
+              security: "none",
+              wsSettings: { path: $trojan_path }
+            },
+            sniffing: {
+              enabled: true,
+              destOverride: ["http", "tls", "quic"],
+              routeOnly: true
+            }
+          }]
+        else [] end
       )
     ) as $inbounds |
     {
@@ -278,79 +436,104 @@ build_xray_server_config() { # build_xray_server_config <输出文件>
   ' >"$dest"
 }
 
-# 统一编排 Xray 与 Nginx（含 443 从旧版 Xray 平滑热切换到 Nginx stream，及失败自动回滚）
+# 列出当前所有应监听的 Xray 内部回环端口
+list_expected_xray_ports() {
+  local -a ports=()
+  (( ${ENABLE_REALITY_SELF:-1} )) && ports+=("$XRAY_SELF_PORT")
+  (( ${ENABLE_XHTTP:-0} )) && ports+=("$XRAY_XHTTP_PORT")
+  [[ ${WS_MODE:-none} != none ]] && ports+=("$XRAY_WS_PORT")
+  (( ${ENABLE_TROJAN:-0} )) && ports+=("$XRAY_TROJAN_PORT")
+  local p
+  for p in $(list_steal_reality_ports); do ports+=("$p"); done
+  if ((${#ports[@]} > 0)); then printf '%s\n' "${ports[@]}"; fi
+}
+
+# 统一编排 Xray + Nginx（含 443 从旧版 Xray 热切到 Nginx stream，及失败自动回滚）
 apply_proxy_stack() {
   local xray_tmp="$WORK_DIR/config.json"
-  local strategy steal_cnt handoff=0 nginx_changed=0 xray_changed=0 p
+  local strategy inbound_cnt handoff=0 nginx_changed=0 xray_changed=0 p
 
+  ensure_protocol_tokens
+  ensure_pq_keys
   strategy="$(resolve_outbound_domain_strategy)"
-  steal_cnt="$(realities_enabled_count)"
-
   build_xray_server_config "$xray_tmp"
-  run_logged "$LOG_DIR/xray-config-test.log" "$XRAY_BIN" run -test -c "$xray_tmp" \
-    || die "Xray 拒绝了生成的服务端配置（详见 $LOG_DIR/xray-config-test.log）"
+  inbound_cnt="$(jq -r '.inbounds | length' "$xray_tmp")"
 
-  if ! same_content "$xray_tmp" "$XRAY_CONF_DIR/config.json"; then
-    xray_changed=1
+  if (( inbound_cnt > 0 )); then
+    run_logged "$LOG_DIR/xray-config-test.log" "$XRAY_BIN" run -test -c "$xray_tmp" \
+      || die "Xray 拒绝了生成的服务端配置（详见 $LOG_DIR/xray-config-test.log）"
+    if ! same_content "$xray_tmp" "$XRAY_CONF_DIR/config.json"; then
+      xray_changed=1
+    fi
   fi
 
-  # 检测公网 $XRAY_PORT 当前是否仍由旧版 Xray 直接监听（需做 443 端口归属热切换）
   if listener_procs "$XRAY_PORT" | grep -qx 'xray'; then
     handoff=1
-    log "检测到 TCP $XRAY_PORT 当前由旧版 Xray 直接监听，将执行平滑热切换：Xray → 127.0.0.1:$XRAY_SELF_PORT，Nginx stream → :$XRAY_PORT"
+    log "检测到 TCP $XRAY_PORT 当前由旧版 Xray 直接监听，执行平滑热切换 → Nginx stream :$XRAY_PORT"
   fi
 
   if (( handoff )); then
-    # 1) 先切 Xray 释放公网 443 并监听回环 10443+
-    atomic_install 640 "root:$XRAY_USER" "$xray_tmp" "$XRAY_CONF_DIR/config.json"
-    if ! systemctl restart xray || ! wait_for_listener "$XRAY_SELF_PORT"; then
-      rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
-      die "443 切换阶段：Xray 未能在回环 127.0.0.1:$XRAY_SELF_PORT 启动，已自动回滚至原配置。"
+    if (( inbound_cnt > 0 )); then
+      atomic_install 640 "root:$XRAY_USER" "$xray_tmp" "$XRAY_CONF_DIR/config.json"
+      if ! systemctl restart xray; then
+        rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
+        die "443 切换阶段：Xray 重启失败，已自动回滚。"
+      fi
+    else
+      systemctl stop xray >/dev/null 2>&1 || true
     fi
-    # 2) 立刻写入 Nginx 8443(proxy_protocol) + 443(stream) 并接管公网 443
+
     stage_nginx_ssl_conf || true
+    stage_nginx_internal_http_conf || true
     stage_nginx_stream_conf || true
     if ! nginx -t -q 2>"$WORK_DIR/nginx-test.err"; then
       cat "$WORK_DIR/nginx-test.err" >&2 || true
       rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
-      die "443 切换阶段：Nginx stream 配置校验失败，已自动回滚至原配置。"
+      die "443 切换阶段：Nginx 配置校验失败，已自动回滚。"
     fi
     systemctl enable nginx >/dev/null 2>&1 || true
     if ! { systemctl is-active --quiet nginx && systemctl reload nginx || systemctl restart nginx; } \
       || ! wait_for_listener "$XRAY_PORT" \
       || ! listener_procs "$XRAY_PORT" | grep -qx 'nginx'; then
       rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
-      die "443 切换阶段：Nginx 未能接管公网 TCP $XRAY_PORT，已自动回滚至原配置。"
+      die "443 切换阶段：Nginx 未能接管公网 TCP $XRAY_PORT，已自动回滚。"
     fi
-    ok "已完成 443 端口热切换：Nginx stream 监听 :$XRAY_PORT，Xray 监听回环 :$XRAY_SELF_PORT（外加 $steal_cnt 个优选大站 REALITY）"
+    ok "已完成 443 端口热切换：Nginx stream 监听 :$XRAY_PORT，Xray 启用 ${inbound_cnt} 个回环入站"
   else
-    # 常规部署或 Phase 2 热更新：先写入并预检 Nginx，再同步 Xray 与 Nginx
     if stage_nginx_ssl_conf; then nginx_changed=1; fi
+    if stage_nginx_internal_http_conf; then nginx_changed=1; fi
     if stage_nginx_stream_conf; then nginx_changed=1; fi
 
     if ! nginx -t -q 2>"$WORK_DIR/nginx-test.err"; then
       cat "$WORK_DIR/nginx-test.err" >&2 || true
       rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
-      die "Nginx 配置校验失败，已自动回滚至变更前状态。"
+      die "Nginx 配置校验失败，已自动回滚。"
     fi
 
-    if (( xray_changed )); then
-      atomic_install 640 "root:$XRAY_USER" "$xray_tmp" "$XRAY_CONF_DIR/config.json"
-      XRAY_RESTART=1
-      ok "已更新 Xray 多入站配置（出站策略：$strategy，BT 拦截：$( (( BLOCK_BITTORRENT )) && echo 开 || echo 关 )，外部大站 REALITY：$steal_cnt 个）"
-    else
-      ok "Xray 多入站配置已是最新（外部大站 REALITY：$steal_cnt 个）"
-    fi
-
-    if (( XRAY_RESTART )) || ! systemctl is-active --quiet xray; then
-      if ! systemctl restart xray || ! wait_for_listener "$XRAY_SELF_PORT"; then
-        journalctl -u xray -n 20 --no-pager >&2 || true
-        rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
-        die "xray 未能在回环端口 127.0.0.1:$XRAY_SELF_PORT 启动，已自动回滚。"
+    if (( inbound_cnt > 0 )); then
+      if (( xray_changed )); then
+        atomic_install 640 "root:$XRAY_USER" "$xray_tmp" "$XRAY_CONF_DIR/config.json"
+        XRAY_RESTART=1
+        ok "已更新 Xray 多协议配置（共 ${inbound_cnt} 个入站，出站：$strategy，BT 拦截：$( (( BLOCK_BITTORRENT )) && echo 开 || echo 关 )）"
+      else
+        ok "Xray 多协议配置已是最新（共 ${inbound_cnt} 个入站）"
       fi
-      ok "xray 服务已启动（主自偷 127.0.0.1:$XRAY_SELF_PORT，共 $((1 + steal_cnt)) 个 REALITY 入站）"
+
+      if (( XRAY_RESTART )) || ! systemctl is-active --quiet xray; then
+        if ! systemctl restart xray; then
+          journalctl -u xray -n 20 --no-pager >&2 || true
+          rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
+          die "xray 启动失败，已自动回滚。"
+        fi
+        ok "xray 服务已启动（${inbound_cnt} 个回环入站）"
+      else
+        ok "xray 服务已在运行，无需重启"
+      fi
     else
-      ok "xray 服务已在运行，无需重启"
+      if systemctl is-active --quiet xray 2>/dev/null; then
+        systemctl disable --now xray >/dev/null 2>&1 || true
+        ok "当前未启用任何 Xray 协议入站，已停用 xray 服务"
+      fi
     fi
 
     if (( nginx_changed )) || ! systemctl is-active --quiet nginx; then
@@ -360,17 +543,16 @@ apply_proxy_stack() {
         rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
         die "nginx 重载失败或未能监听 TCP $XRAY_PORT，已自动回滚。"
       fi
-      ok "nginx 已重载（stream :$XRAY_PORT SNI 分流 + 伪装站 $NGINX_LISTEN:$NGINX_PORT）"
+      ok "nginx 已重载（stream :$XRAY_PORT + 伪装与反代 :$NGINX_PORT）"
     else
-      ok "nginx TLS 与 stream 配置无变化"
+      ok "nginx 配置无变化"
     fi
   fi
 
-  # 校验所有已启用的外部大站 REALITY 回环端口均已成功监听
-  for p in $(list_steal_reality_ports); do
+  for p in $(list_expected_xray_ports); do
     if ! wait_for_listener "$p" 25; then
       rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
-      die "外部大站 REALITY 回环端口 127.0.0.1:$p 未监听，已自动回滚。"
+      die "Xray 回环端口 127.0.0.1:$p 未监听，已自动回滚。"
     fi
   done
 }

@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# uninstall.sh -- 安全卸载 self_reality_xray_deploy 在本机创建的内容（含 Nginx stream 清理）。
-#   bash uninstall.sh            卸载 Xray、nginx HTTP/HTTPS/stream 配置、CLI 命令和 TLS 证书目录
-#   bash uninstall.sh --purge    额外删除伪装站、acme.sh 证书与定时任务、状态目录和日志
-#   bash uninstall.sh --yes      跳过交互确认（非交互模式必须显式传入 --yes）
+# uninstall.sh -- 安全卸载 self_reality_xray_deploy 在本机创建的全部内容（Xray / Hysteria2 / Nginx stream / 订阅 / CLI）。
 set -Eeuo pipefail
 
 readonly HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,6 +11,8 @@ source "$HERE/lib/common.sh"
 source "$HERE/lib/state.sh"
 # shellcheck source=lib/settings.sh
 source "$HERE/lib/settings.sh"
+# shellcheck source=lib/site.sh
+source "$HERE/lib/site.sh"
 # shellcheck source=lib/nginx.sh
 source "$HERE/lib/nginx.sh"
 
@@ -33,12 +32,10 @@ main() {
 
   if (( INTERACTIVE )); then
     printf '%s\n' "即将卸载以下内容（删除前会先备份到 $BACKUP_DIR/）："
-    printf '%s\n' "  · Xray：服务、二进制、$XRAY_USER 用户、$XRAY_CONF_DIR"
-    printf '%s\n' "  · nginx 虚拟主机与 stream 分流：$NGINX_HTTP_CONF、$NGINX_SSL_CONF、$NGINX_STREAM_CONF"
-    printf '%s\n' "  · 全局运维命令：$CLI_BIN / $CLI_ALIAS_BIN 及 journald 限额配置"
-    if [[ -n $DOMAIN ]]; then
-      printf '%s\n' "  · 证书文件：$CERT_DIR_DOMAIN"
-    fi
+    printf '%s\n' "  · Xray 与 Hysteria2：服务、二进制、专用用户、配置目录"
+    printf '%s\n' "  · nginx 配置：HTTP/HTTPS/内部8080 与 stream SNI 分流"
+    printf '%s\n' "  · 全局运维命令：$CLI_BIN / $CLI_ALIAS_BIN、证书重载钩子、静态订阅与 journald 限额"
+    [[ -n $DOMAIN ]] && printf '%s\n' "  · 证书文件：$CERT_DIR_DOMAIN"
     if (( PURGE )); then
       printf '%s\n' "  · （--purge）伪装站：$WEBROOT、acme.sh 证书与定时任务、状态目录 $STATE_DIR、日志 $LOG_DIR"
     fi
@@ -52,22 +49,29 @@ main() {
 
   local backup="$BACKUP_DIR/removed-$(date +%Y%m%d-%H%M%S)" path
   install -d -m 700 "$backup"
-  for path in "$XRAY_CONF_DIR" "$XRAY_UNIT" "$NGINX_MAIN_CONF" "$NGINX_HTTP_CONF" "$NGINX_SSL_CONF" "$NGINX_STREAM_CONF" "$STATE_DIR"; do
+  for path in "$XRAY_CONF_DIR" "$XRAY_UNIT" "$HY2_CONF_DIR" "$HY2_UNIT" "$NGINX_MAIN_CONF" "$NGINX_HTTP_CONF" "$NGINX_SSL_CONF" "$NGINX_INTERNAL_HTTP_CONF" "$NGINX_STREAM_CONF" "$STATE_DIR"; do
     if [[ -e $path ]]; then cp -a "$path" "$backup/"; fi
   done
 
   systemctl disable --now xray >/dev/null 2>&1 || true
   rm -f "$XRAY_UNIT"
-  systemctl daemon-reload
-  systemctl reset-failed xray >/dev/null 2>&1 || true
   rm -rf "$XRAY_CONF_DIR" "$XRAY_ASSET_DIR"
   rm -f "$XRAY_BIN"
-  if getent passwd "$XRAY_USER" >/dev/null; then userdel "$XRAY_USER"; fi
-  ok "已卸载 Xray（服务、二进制、用户、配置）"
+  if getent passwd "$XRAY_USER" >/dev/null; then userdel "$XRAY_USER" 2>/dev/null || true; fi
 
-  rm -f "$CLI_BIN" "$CLI_ALIAS_BIN" "$JOURNALD_CONF"
+  systemctl disable --now hysteria-server >/dev/null 2>&1 || true
+  rm -f "$HY2_UNIT" "$HY2_BIN"
+  rm -rf "$HY2_CONF_DIR"
+  if getent passwd "$HY2_USER" >/dev/null; then userdel "$HY2_USER" 2>/dev/null || true; fi
+
+  systemctl daemon-reload
+  systemctl reset-failed xray hysteria-server >/dev/null 2>&1 || true
+  ok "已卸载 Xray 与 Hysteria2"
+
+  rm -f "$CLI_BIN" "$CLI_ALIAS_BIN" "$JOURNALD_CONF" "$CERT_RELOAD_HOOK"
+  rm -rf "$SUB_WEB_DIR"
   systemctl reload-or-restart systemd-journald >/dev/null 2>&1 || true
-  ok "已移除全局 CLI 软链与 journald 限额配置"
+  ok "已移除全局 CLI、证书钩子、静态订阅与 journald 限额"
 
   remove_nginx_stream_config
   rm -f "/etc/nginx/sites-enabled/$(basename "$NGINX_HTTP_CONF")" "/etc/nginx/sites-enabled/$(basename "$NGINX_SSL_CONF")" \
@@ -77,7 +81,7 @@ main() {
   fi
   if command -v nginx >/dev/null 2>&1 && nginx -t -q 2>/dev/null; then
     if systemctl is-active --quiet nginx; then systemctl reload nginx; fi
-    ok "已移除 nginx 虚拟主机与 stream 分流配置；nginx 已重载"
+    ok "已移除 nginx 虚拟主机与 stream 分流；nginx 已重载"
   else
     warn "nginx 未安装或配置无效；虚拟主机与 stream 文件已移除"
   fi

@@ -51,16 +51,19 @@ self_reality_xray_deploy.run —— 自建 REALITY + Xray + 伪装站单文件�
   bash self_reality_xray_deploy.run                        交互式一键部署（默认）
   bash self_reality_xray_deploy.run --yes                  非交互部署（读环境变量/已保存配置）
   DOMAIN=example.com bash self_reality_xray_deploy.run --yes
-  bash self_reality_xray_deploy.run status                 查看服务、端口、BBR 与证书状态
-  bash self_reality_xray_deploy.run show                   打印客户端分享链接（不含私钥）
-  bash self_reality_xray_deploy.run qr [ip|domain|all|<SNI>] 打印终端二维码
-  bash self_reality_xray_deploy.run export [all|uri|b64|xray|clash|singbox]
-                                                           生成/输出指定客户端配置（含全部 REALITY）
-  bash self_reality_xray_deploy.run reality list           查看全部 REALITY 节点（自偷 + 外部大站）
-  bash self_reality_xray_deploy.run reality add [--auto|<域名>]
-                                                           新增外部大站 REALITY（共用 443 端口）
-  bash self_reality_xray_deploy.run reality del <域名>     移除外部大站 REALITY 并热重载
-  bash self_reality_xray_deploy.run log [xray|nginx] [-f]  查看最近请求/运行日志（保留 3 天）
+  bash self_reality_xray_deploy.run status                 查看服务、端口、BBR、协议栈与证书状态
+  bash self_reality_xray_deploy.run show [用户]            打印全部协议分享链接与订阅地址（不含私钥）
+  bash self_reality_xray_deploy.run qr [all|<关键词>]      打印终端二维码
+  bash self_reality_xray_deploy.run export [all|uri|b64|xray|clash|singbox] [用户]
+                                                           生成/输出全协议客户端配置
+  bash self_reality_xray_deploy.run user <list|add|del>    多用户管理（自动同步 Xray + Hy2 + 订阅）
+  bash self_reality_xray_deploy.run reality <list|add|del|test>
+                                                           管理外部大站 REALITY（共用 443 端口）
+  bash self_reality_xray_deploy.run proto <list|enable|disable|pq>
+                                                           热开关协议模块或后量子实验选项
+  bash self_reality_xray_deploy.run site [status|set ...]  热切换伪装站模式（proxy/tool/custom/minimal）
+  bash self_reality_xray_deploy.run sub <on|off|rotate|url> 管理高熵路径静态聚合订阅
+  bash self_reality_xray_deploy.run log [xray|nginx|hy2] [-f] 查看最近请求/运行日志（保留 3 天）
   bash self_reality_xray_deploy.run sni-test [参数...]     在线运行 SNI-TLS-test 测速优选
   bash self_reality_xray_deploy.run optimize [参数...]     在线运行 vps_optimize 初始化与 BBR
   bash self_reality_xray_deploy.run verify [--no-e2e]      健康与抗探测检查
@@ -144,7 +147,7 @@ parse_command() {
     --yes | --ask | -y) BUNDLE_SCRIPT=deploy; set -- "$cmd" "$@" ;;
     verify) BUNDLE_SCRIPT=verify ;;
     uninstall | remove) BUNDLE_SCRIPT=uninstall ;;
-    status | show | links | qr | export | reality | log | logs | sni-test | sni | optimize | vps-optimize)
+    status | show | links | qr | export | user | users | reality | proto | protocol | site | sub | subscription | log | logs | sni-test | sni | optimize | vps-optimize)
       BUNDLE_SCRIPT=srd
       set -- "$cmd" "$@"
       ;;

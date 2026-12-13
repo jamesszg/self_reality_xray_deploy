@@ -16,6 +16,7 @@ scripts=(
   "$ROOT/uninstall.sh"
   "$ROOT/srd.sh"
   "$ROOT/config.sh"
+  "$ROOT/templates/cert-reload.sh"
   "$TEMPLATE"
 )
 for f in "$ROOT"/lib/*.sh; do
