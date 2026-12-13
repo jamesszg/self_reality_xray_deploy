@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>给 Nginx 开启 HTTP/2 与 TLS 1.3 的几点记录 · LinNote 小站</title>
+  <meta name="description" content="listen 里的 http2 已经是旧写法，ECC 证书怎么用 acme.sh 申请，以及怎么确认协商结果真的是 HTTP/2。">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/style.css">
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem('theme'); } catch (e) {}
+      document.documentElement.dataset.theme = saved === 'light' || saved === 'dark'
+        ? saved
+        : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    })();
+  </script>
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true">L</span>
+        <span>LinNote 小站</span>
+      </a>
+      <div class="header-tools">
+        <button class="icon-btn theme-toggle" type="button" aria-label="切换浅色 / 深色模式" title="切换浅色 / 深色模式">
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <article class="article">
+    <a class="back-link" href="/#posts">返回随笔列表</a>
+    <h1>给 Nginx 开启 HTTP/2 与 TLS 1.3 的几点记录</h1>
+    <div class="meta"><time datetime="2026-11-08">2026-11-08</time><span class="tag">Nginx</span><span class="tag">HTTPS</span><span>约 4 分钟</span></div>
+
+    <div class="prose">
+      <p>最近把一个小站的 Nginx 配置从头整理了一遍，顺便把 TLS 1.3 和 HTTP/2 正式打开。事情本身不大，但有几个容易踩的点值得记一下，省得下次再去翻文档。</p>
+
+      <h2>listen 里的 http2 已经是旧写法</h2>
+      <p>从 1.25.1 开始，HTTP/2 不再挂在 <code>listen</code> 指令上，而是改成了独立的 <code>http2</code> 指令。继续写 <code>listen 443 ssl http2</code> 虽然还能用，但日志里会提示已弃用，新配置建议直接写成：</p>
+      <pre><code>server {
+    listen 443 ssl;
+    http2 on;
+    # ...
+}</code></pre>
+      <p>这样做的好处是一个 <code>server</code> 块里有多条 <code>listen</code> 时不用重复声明，语义也更清楚：HTTP/2 是这个虚拟主机的属性，而不是某个监听端口的属性。</p>
+
+      <h2>证书直接上 ECC</h2>
+      <p>现在基本没有理由再用 RSA 2048 的证书了。用 acme.sh 申请的时候加上 <code>--keylength ec-256</code> 即可：</p>
+      <pre><code>acme.sh --issue -d example.com --keylength ec-256 --webroot /var/www/html
+acme.sh --install-cert -d example.com --ecc \
+  --key-file /etc/nginx/ssl/example.com/privkey.pem \
+  --fullchain-file /etc/nginx/ssl/example.com/fullchain.pem \
+  --reloadcmd "systemctl reload nginx"</code></pre>
+      <p>ECC 证书握手时传输的字节更少，服务端的签名开销也更低。要留意的是 <code>--install-cert</code> 那一步要带 <code>--ecc</code>，续期之后 acme.sh 会自动执行 <code>reloadcmd</code>，Nginx 这边不需要再配别的钩子。</p>
+
+      <h2>协议版本要写明白</h2>
+      <pre><code>ssl_protocols TLSv1.3 TLSv1.2;
+ssl_prefer_server_ciphers off;</code></pre>
+      <p>TLS 1.2 还是留着，一些旧设备仍然只支持它。<code>ssl_prefer_server_ciphers</code> 关掉是故意的：现代客户端默认的套件顺序已经足够好，让客户端来选反而更稳。</p>
+
+      <h2>最后一定亲手验证一遍</h2>
+      <p>配置改完不要只看 <code>nginx -t</code> 通过就放心，实际的协商结果要用两个命令各看一眼：</p>
+      <pre><code>openssl s_client -connect example.com:443 -servername example.com -alpn h2 &lt;/dev/null | grep -E 'Protocol|ALPN|Verify'
+curl -s -o /dev/null -w '%{http_version}\n' https://example.com/</code></pre>
+      <p>前者应该看到 <code>TLSv1.3</code>、<code>ALPN protocol: h2</code> 和 <code>Verify return code: 0</code>，后者应该输出 <code>2</code>。顺便一提，浏览器只在 HTTPS 连接上使用 HTTP/2，明文的 h2c 只出现在服务端之间的场景里，所以想开 HTTP/2 就一定得有证书。</p>
+    </div>
+
+    <p class="article-end">写于 2026 年 11 月 · 如有错漏欢迎指正。</p>
+  </article>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>© 2026 LinNote 小站 · 由 Nginx 提供服务</span>
+      <span>纯静态页面 · 无 Cookie · 无第三方统计</span>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,30 @@
+# 运行态配置、凭据与导出产物 —— 严禁提交任何密钥、证书或个人节点配置
+*.env
+!*.env.example
+*.pem
+*.key
+*.cer
+*.crt
+result.txt
+client.json
+xray-client*.json
+clash-*.yaml
+sing-box*.json
+users.json
+realities.json
+links.txt
+links.b64
+
+# 临时文件与备份
+*.tmp
+*.tmp.*
+*.bak
+*.bak.*
+*.log
+.DS_Store
+Thumbs.db
+
+# 默认保留构建产物 dist/self_reality_xray_deploy.run 以便 GitHub 单命令直拉，
+# 忽略其他临时构建产物
+dist/*
+!dist/self_reality_xray_deploy.run
