@@ -136,6 +136,34 @@ has_global_ipv6() {
   ip -6 addr show scope global 2>/dev/null | grep -q 'inet6 '
 }
 
+# 查询域名的公网 DNS A / AAAA 记录（优先走 DoH 绕过云机 /etc/hosts 内网映射，失败回退 getent 并过滤 ::ffff:）
+public_dns_records() { # public_dns_records <域名> <A|AAAA>
+  local domain=$1 rtype=$2 type_num json out=''
+  if [[ $rtype == AAAA ]]; then type_num=28; else type_num=1; fi
+
+  if command -v jq >/dev/null 2>&1; then
+    json="$(curl -fsS --connect-timeout 4 --max-time 8 -H 'Accept: application/dns-json' \
+      "https://cloudflare-dns.com/dns-query?name=${domain}&type=${rtype}" 2>/dev/null || true)"
+    if [[ -z $json ]] || ! jq -e '.Status == 0' <<<"$json" >/dev/null 2>&1; then
+      json="$(curl -fsS --connect-timeout 4 --max-time 8 \
+        "https://dns.google/resolve?name=${domain}&type=${rtype}" 2>/dev/null || true)"
+    fi
+    if [[ -n $json ]] && jq -e '.Status == 0' <<<"$json" >/dev/null 2>&1; then
+      jq -r --argjson t "$type_num" '.Answer[]? | select(.type == $t) | .data' <<<"$json" \
+        | sort -u | tr '\n' ' '
+      return 0
+    fi
+  fi
+
+  # DoH 不可达时回退 getent，过滤 IPv4 映射的 ::ffff: 地址
+  if [[ $rtype == AAAA ]]; then
+    out="$(getent ahostsv6 "$domain" 2>/dev/null | awk '$1 !~ /^::ffff:/ && $1 !~ /^fe80:/ && $1 != "::1" {print $1}' | sort -u | tr '\n' ' ' || true)"
+  else
+    out="$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)"
+  fi
+  printf '%s' "$out"
+}
+
 # 已安装证书的到期时间，例如 'Feb 23 17:45:54 2027 GMT'。
 cert_expiry() { openssl x509 -noout -enddate -in "$CERT_FULLCHAIN" 2>/dev/null | cut -d= -f2; }
 

@@ -65,8 +65,8 @@ preflight() {
   PUBLIC_IP6="$(public_ipv6)"
 
   local resolved4 resolved6
-  resolved4="$(getent ahostsv4 "$DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)"
-  resolved6="$(getent ahostsv6 "$DOMAIN" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)"
+  resolved4="$(public_dns_records "$DOMAIN" A)"
+  resolved6="$(public_dns_records "$DOMAIN" AAAA)"
 
   if [[ -z $PUBLIC_IP ]]; then
     warn "无法确定本机公网 IPv4；分享链接将使用 $DOMAIN 作为节点地址。"
@@ -166,9 +166,9 @@ issue_cert() {
     log "安装 acme.sh 已为 $DOMAIN 签发的证书"
     need_install=1
   else
-    log "正在向 $ACME_CA 申请 $DOMAIN 的 ECC 证书（HTTP-01 验证，网站目录 $WEBROOT）"
+    log "正在向 $ACME_CA 申请 $DOMAIN 的 ECC 证书（${CERT_KEYLENGTH}，HTTP-01 验证，网站目录 $WEBROOT）"
     run_logged "$LOG_DIR/acme-issue.log" "$acme" --home "$ACME_HOME" --issue --server "$ACME_CA" \
-      -d "$DOMAIN" --keylength ec-256 --webroot "$WEBROOT" || true
+      -d "$DOMAIN" --keylength "$CERT_KEYLENGTH" --webroot "$WEBROOT" || true
     if [[ ! -s $stored ]] || ! openssl x509 -checkend 0 -noout -in "$stored" >/dev/null 2>&1; then
       die "证书签发失败。常见原因：$DOMAIN 未解析到本机、TCP 80 无法从公网访问、或触发了 Let's Encrypt 频率限制。详见 $LOG_DIR/acme-issue.log"
     fi
