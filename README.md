@@ -1,4 +1,4 @@
-# self_reality_xray_deploy `v1.0.0`
+# self_reality_xray_deploy `v1.1.0`
 
 在全新的 Debian / Ubuntu VPS 上，通过**单个自解压脚本**从 0 交互式完成初始化、网络优化、SNI 优选、多协议单 443 部署与全端客户端导出：
 
@@ -7,7 +7,7 @@
 3. **Stage 2 添加式多节点交互向导与伪装站配置**（由声明式 `nodes.json` 统一驱动）：
    - **3 套快捷预设**（推荐双栈 / 全能立体抗封 / 极简纯净）或 **添加式自由搭配节点构建器**：
      - 支持从 **9 种快捷模板**反复追加节点，或按 **协议（`vless`/`vmess`/`trojan`/`hysteria2`）→ 传输方式（`tcp`/`xhttp`/`ws`/`grpc`/`quic`）→ 安全层（`reality-self`/`reality-steal`/`tls`）→ 特性（`none`/`vision`/`vlessenc`/`mldsa65`/`vision+vlessenc`/`vision+mldsa65`）** 自由搭配；
-     - **内置组合兼容性校验器**：自动拦截不合法或冲突搭配（如 `trojan+xhttp+vision`、`vmess+reality`、`ws+reality`、`tcp+tls`、重复 SNI、CDN 域名冲突等）并给出中文原因；
+     - **三态组合兼容性校验器 + 独立端口适配流**：严格区分**本质不支持**（如 `trojan+reality`、`trojan+xhttp`、`vmess+reality`、`ws+reality`、`vision` 非 TCP 等，直接拒绝）与**协议可行但与单 443 复用架构冲突**（如 `Trojan+TCP+TLS`、`VLESS+TCP(Vision)+TLS`、`VMess+TCP+TLS`、或同 SNI 多 REALITY）；遇到架构冲突时，引导用户确认是否强制添加为**独立公网端口节点**（随机端口池 `2053 / 2083 / 2087 / 2096`，均兼容 Cloudflare HTTPS 端口，亦可手填），由 Xray 直接监听并复用本机 ECC 证书（开启 `rejectUnknownSni: true` 抗探测，经典 `VLESS/Trojan+TCP+TLS` 自动配置 `fallbacks → 127.0.0.1:8080` 伪装回落），正常生成全端分享链接/二维码/Clash/sing-box 与 E2E 自检；
      - 支持联动 [jamesszg/SNI-TLS-test_forked](https://github.com/jamesszg/SNI-TLS-test_forked) 在线优选外部大站 REALITY（单 TCP 443 无损 SNI 分流）；
      - 支持 `Hysteria2`（UDP 443 QUIC 晚高峰提速，共享 `ssl-cert` ECC 证书 + `127.0.0.1:8080` 内部伪装反代 + 私有/映射 IPv6 ACL 防护 + 二进制 SHA-256 校验）；
      - **可选后量子安全**：`VLESS Encryption (ML-KEM-768)` / `ML-DSA-65` 签名（自偷与外部大站证书链 `< 3500B` 时自动平滑降级为 `vlessenc` 防静默失败；标准 Clash/sing-box 导出自动过滤后量子条目以保持兼容）；
@@ -16,10 +16,10 @@
 
 ## 单文件一键部署
 
-### 方式一：稳定发布版 `v1.0.0` 下载运行（推荐）
+### 方式一：稳定发布版 `v1.1.0` 下载运行（推荐）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v1.0.0/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && chmod +x /root/self_reality_xray_deploy.run && bash /root/self_reality_xray_deploy.run
+curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v1.1.0/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && chmod +x /root/self_reality_xray_deploy.run && bash /root/self_reality_xray_deploy.run
 ```
 
 ### 方式二：主分支最新构建 / 管道直接运行（已兼容 `/dev/tty` 交互）
@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/m
 ### 非交互自动化部署
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v1.0.0/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && DOMAIN=node1.example.com ENABLE_HY2=1 ENABLE_XHTTP=1 bash /root/self_reality_xray_deploy.run --yes
+curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v1.1.0/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && DOMAIN=node1.example.com ENABLE_HY2=1 ENABLE_XHTTP=1 bash /root/self_reality_xray_deploy.run --yes
 ```
 
 ## 单 443 端口全协议架构
@@ -50,6 +50,10 @@ Internet
   │                  ├── SNI = 优选大站 1..N ──▶ Xray 127.0.0.1:10444+ (外部大站 REALITY: TCP/XHTTP/gRPC, xver=0)
   │                  └── 裸 IP / 未知 SNI    ──▶ Nginx 127.0.0.1:8443 (ssl_reject_handshake on，绝不吐证书)
   ├── UDP :443 ──▶ Hysteria2（ssl-cert 共享 ECC 证书，普通 HTTP/3 探测反代 → 127.0.0.1:8080 伪装站）
+  ├── TCP :2053/2083/2087/2096（可选独立端口适配流，按需开启）
+  │            ──▶ Xray 直连监听（如 Trojan+TCP+TLS / VLESS+TCP(Vision)+TLS / VMess+TCP+TLS / 同 SNI 多 REALITY）
+  │                  ├── 共享 ssl-cert ECC 证书 + rejectUnknownSni: true（未知 SNI/裸 IP 不吐证书）
+  │                  └── 经典 VLESS/Trojan+TCP+TLS 自动 fallbacks → 127.0.0.1:8080 伪装站
   └── TCP :80  ──▶ Nginx HTTP（仅主/CDN 域名响应 ACME 验证与固定跳转，未知 Host/裸 IP 直接 444）
 ```
 
@@ -58,7 +62,7 @@ Internet
 | 命令 | 作用 |
 | --- | --- |
 | `srd status` | 一览服务、TCP/UDP 监听、BBR、证书天数、全部节点清单、伪装站与用户数 |
-| `srd node <list\|add\|del\|builder> [...]` | 添加式节点管理：支持快捷模板、自由搭配（`协议 → 传输 → 安全 → 特性`）与单行热添加 |
+| `srd node <list\|add\|del\|builder> [...]` | 添加式节点管理：支持快捷模板、自由搭配（`协议 → 传输 → 安全 → 特性`）与单行热添加（支持 `--standalone` / `--port <端口>` 走独立端口适配流） |
 | `srd show [用户]` | 打印全部启用节点的分享链接与静态订阅地址（**不含服务端私钥**） |
 | `srd qr [ip\|domain\|all\|<关键词>] [用户]` | 终端输出手机扫码二维码（支持按节点 ID/协议/SNI 筛选，超长后量子链接自动友好提示） |
 | `srd export [all\|uri\|b64\|xray\|xhttp\|clash\|singbox\|<ID>] [用户]` | 一键导出 4 类客户端完整配置或指定节点 Xray JSON |

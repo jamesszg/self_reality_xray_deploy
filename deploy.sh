@@ -53,7 +53,7 @@ preflight() {
       [[ $proc == nginx ]] || die "TCP 端口 $p 已被 “$proc” 占用。请先停止该服务后重试。"
     done
   done
-  if nodes_has_hy2 || (( ENABLE_HY2 )); then
+  if nodes_has_hy2 || nodes_has_standalone_tls_fallback || (( ENABLE_HY2 )); then
     for proc in $(listener_procs "$NGINX_INTERNAL_HTTP_PORT"); do
       [[ $proc == nginx ]] || die "内部回环 TCP 端口 $NGINX_INTERNAL_HTTP_PORT 已被 “$proc” 占用。"
     done
@@ -61,6 +61,11 @@ preflight() {
   for p in $(list_expected_xray_ports); do
     for proc in $(listener_procs "$p"); do
       [[ $proc == xray ]] || die "回环 TCP 端口 $p 已被 “$proc” 占用。请先停止该服务后重试。"
+    done
+  done
+  for p in $(nodes_list_standalone_ports); do
+    for proc in $(listener_procs "$p"); do
+      [[ $proc == xray ]] || die "独立公网 TCP 端口 $p 已被 “$proc” 占用。请先停止该服务或更换节点端口后重试。"
     done
   done
 
@@ -191,7 +196,7 @@ ensure_renewal() {
   if ! crontab -l 2>/dev/null | grep -qE 'acme\.sh.*--cron'; then
     { crontab -l 2>/dev/null || true; echo "17 3 * * * \"$acme\" --cron --home \"$ACME_HOME\" >/dev/null"; } | crontab -
   fi
-  log "续期：acme.sh 定时任务已就绪（续期后自动修复证书权限并重载 nginx / hysteria-server）"
+  log "续期：acme.sh 定时任务已就绪（续期后自动修复证书权限并重载 nginx / hysteria-server / xray）"
 }
 
 materialize_pending_steal_realities() {

@@ -8,6 +8,7 @@ CERT_DIR_DOMAIN="__CERT_DIR_DOMAIN__"
 CERT_FULLCHAIN="__CERT_FULLCHAIN__"
 CERT_PRIVKEY="__CERT_PRIVKEY__"
 CERT_GROUP="__CERT_GROUP__"
+XRAY_CONF_DIR="__XRAY_CONF_DIR__"
 
 if getent group "$CERT_GROUP" >/dev/null 2>&1; then
   [ -d "$CERT_DIR" ] && chown root:"$CERT_GROUP" "$CERT_DIR" && chmod 750 "$CERT_DIR"
@@ -22,4 +23,8 @@ fi
 
 if systemctl is-active --quiet hysteria-server 2>/dev/null; then
   systemctl restart hysteria-server
+fi
+
+if systemctl is-active --quiet xray 2>/dev/null && [ -f "$XRAY_CONF_DIR/config.json" ] && grep -Fq "$CERT_PRIVKEY" "$XRAY_CONF_DIR/config.json" 2>/dev/null; then
+  systemctl restart xray
 fi

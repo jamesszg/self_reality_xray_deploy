@@ -61,6 +61,8 @@ tls_text() { { timeout 20 openssl s_client "$@" </dev/null 2>&1 || true; } | LC_
 
 tls_probe_sni() { tls_text -connect "$1:$XRAY_PORT" -servername "$2" -tls1_3 -alpn h2 >"$3"; }
 
+tls_probe_port() { tls_text -connect "$1:$2" -servername "$3" -tls1_3 -alpn h2 >"$4"; }
+
 served_fingerprint() { awk '/BEGIN CERTIFICATE/,/END CERTIFICATE/' "$1" | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true; }
 
 check_services() {
@@ -81,7 +83,7 @@ check_services() {
 }
 
 check_listeners() {
-  section "监听端口（单 443 Nginx stream + 回环多协议 + 可选 UDP Hysteria2）"
+  section "监听端口（单 443 Nginx stream + 回环多协议 + 可选独立端口 / UDP Hysteria2）"
   local tcp leaked p
   tcp="$(ss -Hltn | awk '{print $4}')"
 
@@ -111,12 +113,15 @@ check_listeners() {
   leaked="$(grep -E ":$NGINX_PORT\$" <<<"$tcp" | grep -vx -- "$NGINX_LISTEN:$NGINX_PORT" || true)"
   if [[ -n $leaked ]]; then fail "伪装站端口 $NGINX_PORT 泄露到非回环地址：$leaked"; else pass "伪装站端口 $NGINX_PORT 仅绑定在 $NGINX_LISTEN"; fi
 
-  if nodes_has_hy2; then
+  if nodes_has_hy2 || nodes_has_standalone_tls_fallback; then
     if grep -qx -- "127.0.0.1:$NGINX_INTERNAL_HTTP_PORT" <<<"$tcp" && [[ $(listener_procs "$NGINX_INTERNAL_HTTP_PORT") == nginx ]]; then
-      pass "Hysteria2 内部伪装端口 127.0.0.1:$NGINX_INTERNAL_HTTP_PORT 由 nginx 提供"
+      pass "内部回环伪装端口 127.0.0.1:$NGINX_INTERNAL_HTTP_PORT 由 nginx 提供（供 Hy2 / 独立端口回落共用）"
     else
-      fail "Hysteria2 内部伪装端口 127.0.0.1:$NGINX_INTERNAL_HTTP_PORT 未就绪"
+      fail "内部回环伪装端口 127.0.0.1:$NGINX_INTERNAL_HTTP_PORT 未就绪"
     fi
+  fi
+
+  if nodes_has_hy2; then
     if ss -Hlun "sport = :$HY2_PORT" 2>/dev/null | grep -q .; then
       pass "Hysteria2 正在监听公网 UDP $HY2_PORT"
     else
@@ -130,6 +135,17 @@ check_listeners() {
       pass "Xray 内部回环 127.0.0.1:$p 正常监听（仅本机可达）"
     else
       fail "Xray 内部回环 127.0.0.1:$p 未由 xray 正常监听"
+    fi
+  done
+
+  for p in $(nodes_list_standalone_ports); do
+    [[ -n $p ]] || continue
+    if [[ $(listener_procs "$p") == xray ]] \
+      && { { [[ $XRAY_LISTEN == 0.0.0.0 || $XRAY_LISTEN == :: ]] && grep -qxE "(\*|0\.0\.0\.0|\[::\]):$p" <<<"$tcp"; } \
+           || grep -qx -- "$XRAY_LISTEN:$p" <<<"$tcp"; }; then
+      pass "Xray 独立公网端口 TCP $p 正常监听（$XRAY_LISTEN:$p）"
+    else
+      fail "Xray 独立公网端口 TCP $p 未由 xray 正常监听"
     fi
   done
 }
@@ -162,14 +178,30 @@ check_site() {
     pass "非 nginx 默认欢迎页"
   fi
 
-  if nodes_has_hy2; then
+  if nodes_has_hy2 || nodes_has_standalone_tls_fallback; then
     local hy_mcode
     hy_mcode="$(curl -s -o /dev/null --max-time 15 "http://127.0.0.1:${NGINX_INTERNAL_HTTP_PORT}/" -w '%{http_code}' 2>/dev/null || true)"
     if [[ $hy_mcode == 200 || $hy_mcode == 301 || $hy_mcode == 302 ]]; then
-      pass "Hysteria2 内部伪装反代端点 127.0.0.1:${NGINX_INTERNAL_HTTP_PORT} 响应正常（HTTP $hy_mcode）"
+      pass "内部回环伪装端点 127.0.0.1:${NGINX_INTERNAL_HTTP_PORT} 响应正常（HTTP $hy_mcode）"
     else
-      fail "Hysteria2 内部伪装反代端点 127.0.0.1:${NGINX_INTERNAL_HTTP_PORT} 响应异常（HTTP ${hy_mcode:-无}）"
+      fail "内部回环伪装端点 127.0.0.1:${NGINX_INTERNAL_HTTP_PORT} 响应异常（HTTP ${hy_mcode:-无}）"
     fi
+  fi
+
+  # 独立公网端口 TCP+TLS 节点浏览器伪装回落校验
+  if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
+    local sp_id sp_sni sp_port sp_code
+    while IFS=$'\x1f' read -r sp_id sp_sni sp_port; do
+      [[ -n $sp_id && -n $sp_port ]] || continue
+      [[ -n $sp_sni ]] || sp_sni="$DOMAIN"
+      sp_code="$(curl -s -o /dev/null --max-time 15 --resolve "${sp_sni}:${sp_port}:127.0.0.1" \
+        -w '%{http_code}' "https://${sp_sni}:${sp_port}/" 2>/dev/null || true)"
+      if [[ $sp_code == 200 || $sp_code == 301 || $sp_code == 302 ]]; then
+        pass "独立端口节点 [${sp_id}] https://${sp_sni}:${sp_port}/ 伪装回落正常（HTTP ${sp_code}，证书受信任）"
+      else
+        fail "独立端口节点 [${sp_id}] https://${sp_sni}:${sp_port}/ 伪装回落异常（HTTP ${sp_code:-无}）"
+      fi
+    done < <(jq -r '.nodes[] | select(.enabled != false and .security == "tls" and .transport == "tcp" and (.proto == "vless" or .proto == "trojan") and (.public_port // 0) > 0 and (((.feature // "none") | test("vlessenc")) | not)) | [.id, (.sni // ""), ((.public_port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
   fi
 
   if (( ENABLE_SUB )) && [[ -n ${SUB_TOKEN:-} && -f $SUB_WEB_DIR/sub.txt ]]; then
@@ -259,20 +291,40 @@ check_public_tls() {
     fail "裸连 IP 仍返回了证书"
   fi
 
-  # 外部大站 REALITY 回落真证书校验（读取 nodes.json）
+  # 外部大站 REALITY 回落真证书校验（覆盖单 443 与独立公网端口）
   if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
-    local sni s_out s_fp
-    while IFS= read -r sni; do
+    local sni pub_port probe_port s_out s_fp port_note
+    while IFS=$'\x1f' read -r sni pub_port; do
       [[ -n $sni ]] || continue
-      s_out="$WORK_DIR/steal-$(sni_to_slug "$sni").txt"
-      tls_probe_sni 127.0.0.1 "$sni" "$s_out"
+      if (( ${pub_port:-0} > 0 )); then
+        probe_port="$pub_port"
+        port_note="独立TCP:${pub_port}"
+      else
+        probe_port="$XRAY_PORT"
+        port_note="TCP:${XRAY_PORT}"
+      fi
+      s_out="$WORK_DIR/steal-$(sni_to_slug "$sni")-${probe_port}.txt"
+      tls_probe_port 127.0.0.1 "$probe_port" "$sni" "$s_out"
       s_fp="$(served_fingerprint "$s_out" | sed 's/.*=//')"
       if grep -q 'Protocol *: *TLSv1.3' "$s_out" && grep -q 'Verify return code: 0 (ok)' "$s_out" && [[ -n $s_fp && $s_fp != "$CERT_FP" ]]; then
-        pass "外部大站 REALITY ($sni) 回落正常：TLS 1.3 + 目标真证书（SHA-256 ${s_fp:0:23}...）"
+        pass "外部大站 REALITY ($sni @ ${port_note}) 回落正常：TLS 1.3 + 目标真证书（SHA-256 ${s_fp:0:23}...）"
       else
-        fail "外部大站 REALITY ($sni) 回落异常"
+        fail "外部大站 REALITY ($sni @ ${port_note}) 回落异常"
       fi
-    done < <(jq -r '.nodes[] | select(.enabled != false and .security == "reality-steal") | .sni' "$NODES_FILE" 2>/dev/null || true)
+    done < <(jq -r '.nodes[] | select(.enabled != false and .security == "reality-steal") | [(.sni // ""), ((.public_port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
+
+    # 独立端口 TLS 抗探测校验（rejectUnknownSni 生效，未知 SNI 绝不吐证书）
+    local sp_id sp_port sp_wrong
+    while IFS=$'\x1f' read -r sp_id sp_port; do
+      [[ -n $sp_id && ${sp_port:-0} -gt 0 ]] || continue
+      sp_wrong="$WORK_DIR/standalone-wrong-${sp_port}.txt"
+      tls_text -connect "127.0.0.1:${sp_port}" -servername "invalid-probe.example.invalid" -tls1_3 >"$sp_wrong"
+      if [[ -z $(served_fingerprint "$sp_wrong") ]]; then
+        pass "抗探测：独立端口 [${sp_id}] TCP ${sp_port} 未知 SNI 已拒绝握手，未泄露证书"
+      else
+        fail "独立端口 [${sp_id}] TCP ${sp_port} 对未知 SNI 仍返回了证书"
+      fi
+    done < <(jq -r '.nodes[] | select(.enabled != false and .security == "tls" and .proto != "hysteria2" and (.public_port // 0) > 0) | [.id, ((.public_port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
   fi
 }
 
@@ -369,20 +421,30 @@ check_e2e() {
   pq_enc="$(pq_key_field vless_encryption)"
   pq_verify="$(pq_key_field mldsa65_verify)"
 
-  local id proto tr sec feat sni port path pbk sid srv eff_sid label cfg
-  while IFS=$'\x1f' read -r id proto tr sec feat sni port path pbk sid; do
+  local id proto tr sec feat sni port pub_port eff_port path pbk sid srv eff_sid label cfg
+  while IFS=$'\x1f' read -r id proto tr sec feat sni port pub_port path pbk sid; do
     [[ -n $id ]] || continue
     if [[ $proto == hysteria2 ]]; then
       _run_hy2_e2e "${_uname:-default}" "$u_pass"
       continue
     fi
-    [[ -n $sni ]] || sni="${CDN_DOMAIN:-$DOMAIN}"
+    if [[ -z $sni ]]; then
+      if [[ $tr == tcp ]]; then sni="$DOMAIN"; else sni="${CDN_DOMAIN:-$DOMAIN}"; fi
+    fi
+    if (( ${pub_port:-0} > 0 )); then eff_port="$pub_port"; else eff_port="$XRAY_PORT"; fi
+
     if [[ $sec == reality-self ]]; then
       srv="$address"
+      if (( ${pub_port:-0} > 0 )) && ! timeout 3 bash -c "exec 3<>/dev/tcp/$srv/$eff_port" 2>/dev/null; then
+        srv='127.0.0.1'
+      fi
       eff_sid="${u_sid:-$SHORT_ID}"
       [[ -n $pbk ]] || pbk="$PUBLIC_KEY"
     elif [[ $sec == reality-steal ]]; then
       srv="$address"
+      if (( ${pub_port:-0} > 0 )) && ! timeout 3 bash -c "exec 3<>/dev/tcp/$srv/$eff_port" 2>/dev/null; then
+        srv='127.0.0.1'
+      fi
       eff_sid="$sid"
     else
       srv='127.0.0.1'
@@ -391,11 +453,12 @@ check_e2e() {
     socks="$(free_port_from 18080)"
     http="$(free_port_from $((socks + 1)))"
     cfg="$WORK_DIR/e2e-${id}.json"
-    render_xray_node_client_json "$cfg" "$srv" "$proto" "$tr" "$sec" "$feat" "$sni" "$path" \
+    render_xray_node_client_json "$cfg" "$srv" "$eff_port" "$proto" "$tr" "$sec" "$feat" "$sni" "$path" \
       "$CLIENT_AUTH_FIELD" "$pbk" "$eff_sid" "${u_uuid:-$UUID}" "$u_pass" "$pq_enc" "$pq_verify" "$socks" "$http"
     label="${id} ${proto^^}+${tr^^}+${sec}"
     [[ $feat != none ]] && label+="(${feat})"
     [[ $sec == reality-steal ]] && label+=":${sni}"
+    (( ${pub_port:-0} > 0 )) && label+=" [独立TCP:${eff_port}]"
     _run_xray_e2e_cfg "$label" "$cfg" "$socks"
   done < <(_iter_enabled_nodes_tsv)
 }

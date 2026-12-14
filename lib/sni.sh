@@ -66,7 +66,7 @@ add_steal_reality_node() { # add_steal_reality_node <sni> [force=0|1] [transport
     warn "域名 $sni 已用于主自偷 REALITY，无需重复添加为外部大站。"
     return 1
   fi
-  if declare -F nodes_has_steal_sni >/dev/null 2>&1 && nodes_has_steal_sni "$sni"; then
+  if declare -F nodes_has_shared_steal_sni >/dev/null 2>&1 && nodes_has_shared_steal_sni "$sni"; then
     ok "外部大站 REALITY（$sni）已在节点列表中，沿用现有配置"
     return 0
   fi

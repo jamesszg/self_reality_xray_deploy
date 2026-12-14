@@ -313,7 +313,7 @@ EOF
 EOF
             ;;
         esac
-      done < <(jq -r '.nodes[] | select(.enabled != false and .security == "tls" and .proto != "hysteria2") | [(.id // ""), (.proto // ""), (.transport // ""), ((.port // 0)|tostring), (.path // "")] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
+      done < <(jq -r '.nodes[] | select(.enabled != false and .security == "tls" and .proto != "hysteria2" and (.public_port // 0) == 0) | [(.id // ""), (.proto // ""), (.transport // ""), ((.port // 0)|tostring), (.path // "")] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
     fi
 
     if [[ ${ENABLE_SUB:-0} == 1 && -n ${SUB_TOKEN:-} ]]; then
@@ -342,16 +342,18 @@ stage_nginx_ssl_conf() {
   enable_vhost "$WORK_DIR/nginx-ssl.conf" "$NGINX_SSL_CONF"
 }
 
-# 生成 127.0.0.1:8080 内部纯 HTTP 伪装站（仅在启用 Hysteria2 时启用，避免与 8443 proxy_protocol 冲突）
+# 生成 127.0.0.1:8080 内部纯 HTTP 伪装站（供 Hysteria2 伪装反代及独立端口 TCP+TLS 节点 fallbacks 共用）
 stage_nginx_internal_http_conf() {
   local enabled="/etc/nginx/sites-enabled/$(basename "$NGINX_INTERNAL_HTTP_CONF")"
-  local want_hy2=0
+  local want_internal=0
   if declare -F nodes_has_hy2 >/dev/null 2>&1 && [[ -s ${NODES_FILE:-} ]]; then
-    nodes_has_hy2 && want_hy2=1
+    if nodes_has_hy2 || { declare -F nodes_has_standalone_tls_fallback >/dev/null 2>&1 && nodes_has_standalone_tls_fallback; }; then
+      want_internal=1
+    fi
   elif [[ ${ENABLE_HY2:-0} == 1 ]]; then
-    want_hy2=1
+    want_internal=1
   fi
-  if (( ! want_hy2 )); then
+  if (( ! want_internal )); then
     if [[ -e $NGINX_INTERNAL_HTTP_CONF || -L $enabled ]]; then
       rm -f "$enabled" "$NGINX_INTERNAL_HTTP_CONF"
       return 0
@@ -362,7 +364,7 @@ stage_nginx_internal_http_conf() {
   local tmp="$WORK_DIR/srd-internal-http.conf"
   {
     cat <<EOF
-# Managed by self_reality_xray_deploy -- 仅监听本机回环 127.0.0.1:${NGINX_INTERNAL_HTTP_PORT}，专供 Hysteria2 伪装反代使用。
+# Managed by self_reality_xray_deploy -- 仅监听本机回环 127.0.0.1:${NGINX_INTERNAL_HTTP_PORT}，供 Hysteria2 伪装反代及独立端口 TCP+TLS fallbacks 共用。
 server {
     listen 127.0.0.1:${NGINX_INTERNAL_HTTP_PORT};
     server_name _;
@@ -402,7 +404,7 @@ EOF
         printf '        %s  127.0.0.1:%s;\n' "$sni" "$port"
         [[ ${sni,,} == "$DOMAIN" ]] && domain_mapped=1
         [[ -n ${CDN_DOMAIN:-} && ${sni,,} == "$CDN_DOMAIN" ]] && cdn_mapped=1
-      done < <(jq -r '.nodes[] | select(.enabled != false and (.security == "reality-self" or .security == "reality-steal")) | [(.sni // ""), ((.port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
+      done < <(jq -r '.nodes[] | select(.enabled != false and (.public_port // 0) == 0 and (.security == "reality-self" or .security == "reality-steal")) | [(.sni // ""), ((.port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
     fi
     if (( ! domain_mapped )); then
       printf '        %s  %s;\n' "$DOMAIN" "$nginx_target"

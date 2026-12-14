@@ -278,7 +278,7 @@ validate_settings() {
 format_protocol_summary() {
   if [[ -s ${NODES_FILE:-} ]] && command -v jq >/dev/null 2>&1; then
     local summary
-    summary="$(jq -r '[.nodes[] | select(.enabled != false) | (.proto + "+" + .transport + "+" + .security + (if .feature != "none" then "(" + .feature + ")" else "" end))] | join(" | ")' "$NODES_FILE" 2>/dev/null || true)"
+    summary="$(jq -r '[.nodes[] | select(.enabled != false) | (.proto + "+" + .transport + "+" + .security + (if (.feature // "none") != "none" then "(" + .feature + ")" else "" end) + (if (.public_port // 0) > 0 then "[:" + (.public_port|tostring) + "]" else "" end))] | join(" | ")' "$NODES_FILE" 2>/dev/null || true)"
     if [[ -n $summary ]]; then
       printf '%s' "$summary"
       return 0
@@ -362,7 +362,7 @@ prompt_protocol_matrix() {
   printf '%s\n' "  1) 推荐双栈（默认）：自偷 VLESS+TCP(Vision)+REALITY + Hysteria2 (UDP 443)"
   printf '%s\n' "  2) 全能立体抗封：自偷 REALITY + Hysteria2 + VLESS+XHTTP+TLS（支持 CDN 复活）"
   printf '%s\n' "  3) 极简纯净：仅自偷 VLESS+TCP(Vision)+REALITY"
-  printf '%s\n' "  4) 自定义添加节点（支持快捷模板 + 协议/传输/安全/特性自由搭配，不支持组合自动拦截）"
+  printf '%s\n' "  4) 自定义添加节点（支持快捷模板 + 协议/传输/安全/特性自由搭配，单 443 冲突可转独立公网端口）"
 
   local preset=''
   prompt_input preset "请选择部署方案 [回车 = 1]："

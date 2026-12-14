@@ -144,11 +144,17 @@ cmd_status() {
   done
 
   printf '\n  %s\n' "关键端口监听："
-  local p procs has_hy2=0
-  if nodes_has_hy2 || (( ENABLE_HY2 )); then has_hy2=1; fi
-  for p in 80 "$XRAY_PORT" "$NGINX_PORT" $( (( has_hy2 )) && echo "$NGINX_INTERNAL_HTTP_PORT" ) $(list_expected_xray_ports); do
+  local p procs has_hy2=0 has_int_http=0
+  if nodes_has_hy2 || (( ENABLE_HY2 )); then has_hy2=1; has_int_http=1; fi
+  if nodes_has_standalone_tls_fallback; then has_int_http=1; fi
+  for p in 80 "$XRAY_PORT" "$NGINX_PORT" $( (( has_int_http )) && echo "$NGINX_INTERNAL_HTTP_PORT" ) $(list_expected_xray_ports); do
     procs="$(listener_procs "$p" | tr '\n' ',' | sed 's/,$//')"
     printf '    TCP %-6s → %s\n' "$p" "${procs:-（未监听）}"
+  done
+  for p in $(nodes_list_standalone_ports); do
+    [[ -n $p ]] || continue
+    procs="$(listener_procs "$p" | tr '\n' ',' | sed 's/,$//')"
+    printf '    独立TCP %-4s → %s\n' "$p" "${procs:-（未监听）}"
   done
   if (( has_hy2 )); then
     local uprocs
@@ -166,7 +172,7 @@ cmd_node() {
   case $sub in
     list | ls)
       print_nodes_table
-      printf '\n%s\n' "${C_DIM}添加节点：${CLI_NAME} node add（交互式）或 ${CLI_NAME} node add <协议> <传输> <安全> <特性> [SNI] | 删除：${CLI_NAME} node del <ID>${C_RESET}"
+      printf '\n%s\n' "${C_DIM}添加节点：${CLI_NAME} node add（交互式）或 ${CLI_NAME} node add <协议> <传输> <安全> <特性> [SNI] [--standalone|--port <端口>] | 删除：${CLI_NAME} node del <ID>${C_RESET}"
       ;;
     add)
       if (($# == 0)); then
@@ -174,7 +180,7 @@ cmd_node() {
         snapshot_before_change node-add
         local before_cnt
         before_cnt="$(nodes_count)"
-        printf '\n%s\n' "添加方式： 1) 从快捷模板添加  2) 自由搭配新建节点（协议 → 传输 → 安全 → 特性，自动校验兼容性）"
+        printf '\n%s\n' "添加方式： 1) 从快捷模板添加  2) 自由搭配新建节点（协议 → 传输 → 安全 → 特性，自动校验兼容性与独立端口适配）"
         local pick=''
         prompt_input pick "请选择 [回车 = 2]："
         case "${pick:-2}" in
@@ -186,22 +192,72 @@ cmd_node() {
           ok "新节点已热生效并刷新客户端配置与订阅"
           print_nodes_table
         fi
-      elif (($# >= 4 && $# <= 5)); then
-        local proto="${1,,}" tr="${2,,}" sec="${3,,}" feat="${4,,}" sni="${5:-}"
+      else
+        local -a pos=()
+        local want_standalone=0 custom_port='' arg
+        while (($#)); do
+          arg=$1
+          case $arg in
+            --standalone) want_standalone=1 ;;
+            --port=*) want_standalone=1; custom_port="${arg#--port=}" ;;
+            --port)
+              shift
+              (($#)) || die "--port 需要指定端口号（推荐 2053/2083/2087/2096）"
+              want_standalone=1
+              custom_port="$1"
+              ;;
+            -*) die "未知参数：$arg（可选：--standalone / --port <端口号>）" ;;
+            *) pos+=("$arg") ;;
+          esac
+          shift
+        done
+        if ((${#pos[@]} < 4 || ${#pos[@]} > 5)); then
+          die "用法：${CLI_NAME} node add  或  ${CLI_NAME} node add <vless|vmess|trojan|hysteria2> <tcp|xhttp|ws|grpc|quic> <reality-self|reality-steal|tls> <none|vision|vlessenc|mldsa65|vision+vlessenc|vision+mldsa65> [SNI] [--standalone | --port <端口>]"
+        fi
+        local proto="${pos[0],,}" tr="${pos[1],,}" sec="${pos[2],,}" feat="${pos[3],,}" sni="${pos[4]:-}"
         sni="${sni,,}"
+        if [[ $proto == hysteria2 ]] && (( want_standalone )); then
+          die "Hysteria2 固定监听 UDP ${HY2_PORT}，无需 --standalone / --port 参数"
+        fi
         if [[ $sec == reality-steal ]]; then
           [[ -n $sni ]] || die "reality-steal 必须提供外部大站 SNI（第 5 个参数）"
           check_domain "$sni" || exit 1
         fi
-        validate_node_combo "$proto" "$tr" "$sec" "$feat" "$sni" || exit 1
+        local v_rc=0 pub_port=0
+        validate_node_combo "$proto" "$tr" "$sec" "$feat" "$sni" || v_rc=$?
+        if (( v_rc == 1 )); then
+          exit 1
+        elif (( v_rc == 2 )); then
+          if (( want_standalone )); then
+            if [[ -n $custom_port ]]; then
+              validate_standalone_port "$custom_port" || exit 1
+              pub_port="$custom_port"
+            else
+              pub_port="$(allocate_standalone_port)"
+            fi
+          elif [[ -t 0 && -t 1 ]] || sh -c ': </dev/tty' 2>/dev/null; then
+            _prompt_standalone_adaptation pub_port "$proto" "$tr" "$sec" "$feat" || return 0
+          else
+            die "架构冲突（${COMBO_ADAPT_REASON}）。如需强制分配独立公网端口（2053/2083/2087/2096），请追加 --standalone 或 --port <端口>。"
+          fi
+        elif (( want_standalone )); then
+          if [[ -n $custom_port ]]; then
+            validate_standalone_port "$custom_port" || exit 1
+            pub_port="$custom_port"
+          else
+            pub_port="$(allocate_standalone_port)"
+          fi
+        fi
         snapshot_before_change "node-add-${proto}-${tr}"
         local new_id
-        new_id="$(append_node_record "$proto" "$tr" "$sec" "$feat" "$sni")"
+        new_id="$(append_node_record "$proto" "$tr" "$sec" "$feat" "$sni" "$pub_port" "" "" "" "" "$pub_port")"
         _commit_nodes_change
-        ok "已添加节点 [$new_id]（${proto}+${tr}+${sec}+${feat}）并热生效"
+        if (( pub_port > 0 )); then
+          ok "已以独立公网端口模式添加节点 [$new_id]（${proto}+${tr}+${sec}+${feat}，公网 TCP:${pub_port}）并热生效"
+        else
+          ok "已添加节点 [$new_id]（${proto}+${tr}+${sec}+${feat}）并热生效"
+        fi
         print_nodes_table
-      else
-        die "用法：${CLI_NAME} node add  或  ${CLI_NAME} node add <vless|vmess|trojan|hysteria2> <tcp|xhttp|ws|grpc|quic> <reality-self|reality-steal|tls> <none|vision|vlessenc|mldsa65|vision+vlessenc|vision+mldsa65> [SNI]"
       fi
       ;;
     builder | edit)
@@ -280,7 +336,7 @@ cmd_export() {
       if [[ -n $nf && -f $nf ]]; then
         cat "$nf"
       elif [[ -f $out_dir/xray-client.json && -s $NODES_FILE ]] \
-        && jq -e --arg id "$fmt" '.nodes[] | select(.enabled != false and .id == $id and .security == "reality-self")' "$NODES_FILE" >/dev/null 2>&1; then
+        && jq -e --arg id "$fmt" '.nodes[] | select(.enabled != false and .id == $id and .security == "reality-self" and (.public_port // 0) == 0)' "$NODES_FILE" >/dev/null 2>&1; then
         cat "$out_dir/xray-client.json"
       else
         die "未找到节点 ${fmt} 对应的 Xray 客户端配置"
@@ -346,16 +402,17 @@ cmd_reality() {
     list | ls)
       need_root
       require_deployed_creds
-      section "已配置的 REALITY 节点（共用公网 TCP $XRAY_PORT）"
-      printf '  %-5s %-8s %-11s %-26s %-16s %-14s %-10s %s\n' 'ID' '类型' '传输' 'SNI' '本地回环' '特性' 'ShortID' 'PublicKey(前缀)'
-      local id sec tr sni port feat sid pbk label
-      while IFS=$'\x1f' read -r id sec tr sni port feat sid pbk; do
+      section "已配置的 REALITY 节点（单 443 分流 + 独立公网端口）"
+      printf '  %-5s %-8s %-11s %-26s %-16s %-14s %-10s %s\n' 'ID' '类型' '传输' 'SNI' '监听端点' '特性' 'ShortID' 'PublicKey(前缀)'
+      local id sec tr sni port pub_port feat sid pbk label listen_disp
+      while IFS=$'\x1f' read -r id sec tr sni port pub_port feat sid pbk; do
         [[ -n $id ]] || continue
         if [[ $sec == reality-self ]]; then label='自偷主力'; else label='外部大站'; fi
+        if (( ${pub_port:-0} > 0 )); then listen_disp="独立TCP:${pub_port}"; else listen_disp="127.0.0.1:${port}"; fi
         printf '  %-5s %-8s %-11s %-26s %-16s %-14s %-10s %s\n' \
-          "$id" "$label" "$tr" "$sni" "127.0.0.1:$port" "$feat" "${sid:-$SHORT_ID}" "${pbk:0:14}..."
+          "$id" "$label" "$tr" "$sni" "$listen_disp" "$feat" "${sid:-$SHORT_ID}" "${pbk:0:14}..."
       done < <(jq -r '.nodes[] | select(.enabled != false and (.security == "reality-self" or .security == "reality-steal")) | [
-        (.id // ""), (.security // ""), (.transport // ""), (.sni // ""), ((.port // 0)|tostring), (.feature // "none"), (.short_id // ""), (.public_key // "")
+        (.id // ""), (.security // ""), (.transport // ""), (.sni // ""), ((.port // 0)|tostring), ((.public_port // 0)|tostring), (.feature // "none"), (.short_id // ""), (.public_key // "")
       ] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
       ;;
     add)

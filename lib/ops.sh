@@ -155,6 +155,14 @@ cmd_update() {
             die "新版 Xray-core 启动后回环端口 127.0.0.1:${p} 未监听，已自动回滚到 ${x_have}"
           fi
         done
+        if declare -F nodes_list_standalone_ports >/dev/null 2>&1; then
+          for p in $(nodes_list_standalone_ports); do
+            if ! wait_for_listener "$p" 25; then
+              _restore_prev_xray "$prev_dir"
+              die "新版 Xray-core 启动后独立公网端口 TCP:${p} 未监听，已自动回滚到 ${x_have}"
+            fi
+          done
+        fi
       fi
       xray_updated=1
       ok "Xray-core 已升级：${x_have:-无} → ${x_want}"

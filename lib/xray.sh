@@ -35,10 +35,33 @@ download_xray() {
   XRAY_RESTART=1
 }
 
+ensure_xray_service_unit() {
+  if ! getent group "$CERT_GROUP" >/dev/null 2>&1; then
+    groupadd --system "$CERT_GROUP"
+  fi
+  if id -u "$XRAY_USER" >/dev/null 2>&1; then
+    usermod -aG "$CERT_GROUP" "$XRAY_USER" >/dev/null 2>&1 || true
+  fi
+  if declare -F ensure_cert_group_and_perms >/dev/null 2>&1; then
+    ensure_cert_group_and_perms
+  fi
+  render "$HERE/templates/xray.service" "$WORK_DIR/xray.service" \
+    "XRAY_USER=$XRAY_USER" "CERT_GROUP=$CERT_GROUP" "XRAY_BIN=$XRAY_BIN" "XRAY_CONF_DIR=$XRAY_CONF_DIR" "XRAY_ASSET_DIR=$XRAY_ASSET_DIR"
+  if ! same_content "$WORK_DIR/xray.service" "$XRAY_UNIT"; then
+    install -m 644 -o root -g root "$WORK_DIR/xray.service" "$XRAY_UNIT"
+    systemctl daemon-reload
+    XRAY_RESTART=1
+  fi
+}
+
 install_xray() {
+  if ! getent group "$CERT_GROUP" >/dev/null 2>&1; then
+    groupadd --system "$CERT_GROUP"
+  fi
   if ! id -u "$XRAY_USER" >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$XRAY_USER"
   fi
+  usermod -aG "$CERT_GROUP" "$XRAY_USER" >/dev/null 2>&1 || true
   install -d -m 750 -o root -g "$XRAY_USER" "$XRAY_CONF_DIR" "$XRAY_ASSET_DIR"
 
   local want have
@@ -59,12 +82,7 @@ install_xray() {
     ok "Xray-core $want 安装完成${have:+（替换了 $have）}"
   fi
 
-  render "$HERE/templates/xray.service" "$WORK_DIR/xray.service" \
-    "XRAY_USER=$XRAY_USER" "XRAY_BIN=$XRAY_BIN" "XRAY_CONF_DIR=$XRAY_CONF_DIR" "XRAY_ASSET_DIR=$XRAY_ASSET_DIR"
-  if ! same_content "$WORK_DIR/xray.service" "$XRAY_UNIT"; then
-    install -m 644 -o root -g root "$WORK_DIR/xray.service" "$XRAY_UNIT"
-    XRAY_RESTART=1
-  fi
+  ensure_xray_service_unit
   systemctl daemon-reload
   systemctl enable xray >/dev/null 2>&1
 }
@@ -231,6 +249,10 @@ build_xray_server_config() { # build_xray_server_config <输出文件>
   jq -n \
     --arg mldsa_seed "$mldsa_seed" \
     --arg vless_dec "$vless_dec" \
+    --arg xray_listen "$XRAY_LISTEN" \
+    --arg cert_fullchain "$CERT_FULLCHAIN" \
+    --arg cert_privkey "$CERT_PRIVKEY" \
+    --argjson internal_http_port "$NGINX_INTERNAL_HTTP_PORT" \
     --argjson max_time_diff "$MAX_TIME_DIFF" \
     --argjson block_bt "$BLOCK_BITTORRENT" \
     --arg strategy "$strategy" \
@@ -247,56 +269,83 @@ build_xray_server_config() { # build_xray_server_config <输出文件>
     ) as $rules |
     (
       ($nodes_obj.nodes // [])
-      | map(select(.enabled != false and .proto != "hysteria2" and (.port // 0) > 0))
+      | map(select(.enabled != false and .proto != "hysteria2" and (((.public_port // 0) > 0) or ((.port // 0) > 0))))
       | map(
           . as $n |
           ($n.feature // "none") as $feat |
           ($n.security == "reality-self" or $n.security == "reality-steal") as $is_reality |
+          (($n.public_port // 0) > 0) as $is_standalone |
+          (if $is_standalone then $n.public_port else $n.port end) as $listen_port |
           (if $n.transport == "tcp" then "raw" else $n.transport end) as $net |
+          ($is_standalone and ($n.security == "tls") and ($n.transport == "tcp") and ($n.proto == "vless" or $n.proto == "trojan") and (($feat | test("vlessenc")) | not)) as $has_tls_fallback |
           {
             tag: $n.tag,
-            listen: "127.0.0.1",
-            port: $n.port,
+            listen: (if $is_standalone then $xray_listen else "127.0.0.1" end),
+            port: $listen_port,
             protocol: $n.proto,
             settings: (
-              if $n.proto == "vless" then {
-                clients: (if ($feat | test("vision")) then $vision_clients else $plain_vless_clients end),
-                decryption: (if ($feat | test("vlessenc")) then $vless_dec else "none" end)
-              }
-              elif $n.proto == "vmess" then {
-                clients: $vmess_clients
-              }
-              else {
-                clients: $trojan_clients
-              }
-              end
+              (
+                if $n.proto == "vless" then {
+                  clients: (if ($feat | test("vision")) then $vision_clients else $plain_vless_clients end),
+                  decryption: (if ($feat | test("vlessenc")) then $vless_dec else "none" end)
+                }
+                elif $n.proto == "vmess" then {
+                  clients: $vmess_clients
+                }
+                else {
+                  clients: $trojan_clients
+                }
+                end
+              )
+              + (if $has_tls_fallback then {
+                  fallbacks: [{ dest: ("127.0.0.1:" + ($internal_http_port | tostring)) }]
+                } else {} end)
             ),
             streamSettings: (
               {
                 network: $net,
-                security: (if $is_reality then "reality" else "none" end)
+                security: (
+                  if $is_reality then "reality"
+                  elif $is_standalone then "tls"
+                  else "none"
+                  end
+                )
               }
               + (if $n.transport == "xhttp" then { xhttpSettings: { path: $n.path, mode: "auto" } } else {} end)
               + (if $n.transport == "ws" then { wsSettings: { path: $n.path } } else {} end)
               + (if $n.transport == "grpc" then { grpcSettings: { serviceName: $n.path } } else {} end)
-              + (if $is_reality then {
-                  realitySettings: (
-                    {
-                      target: $n.target,
-                      xver: (if $n.security == "reality-self" then 1 else 0 end),
-                      serverNames: [$n.sni],
-                      privateKey: $n.private_key,
-                      shortIds: (
-                        if $n.security == "reality-self" and ($user_sids | length) > 0 then $user_sids
-                        else [$n.short_id]
-                        end
-                      ),
-                      maxTimeDiff: $max_time_diff
-                    }
-                    + (if ($feat | test("mldsa65")) and $mldsa_seed != "" then { mldsa65Seed: $mldsa_seed } else {} end)
-                  ),
-                  sockopt: { acceptProxyProtocol: true }
-                } else {} end)
+              + (if $is_reality then (
+                  {
+                    realitySettings: (
+                      {
+                        target: $n.target,
+                        xver: (if $n.security == "reality-self" then 1 else 0 end),
+                        serverNames: [$n.sni],
+                        privateKey: $n.private_key,
+                        shortIds: (
+                          if $n.security == "reality-self" and ($user_sids | length) > 0 then $user_sids
+                          else [$n.short_id]
+                          end
+                        ),
+                        maxTimeDiff: $max_time_diff
+                      }
+                      + (if ($feat | test("mldsa65")) and $mldsa_seed != "" then { mldsa65Seed: $mldsa_seed } else {} end)
+                    )
+                  }
+                  + (if $is_standalone then {} else { sockopt: { acceptProxyProtocol: true } } end)
+                )
+                elif $is_standalone then {
+                  tlsSettings: {
+                    rejectUnknownSni: true,
+                    minVersion: "1.2",
+                    alpn: (if $n.transport == "grpc" then ["h2"] elif $n.transport == "xhttp" then ["h2", "http/1.1"] else ["http/1.1"] end),
+                    certificates: [{
+                      certificateFile: $cert_fullchain,
+                      keyFile: $cert_privkey
+                    }]
+                  }
+                }
+                else {} end)
             ),
             sniffing: {
               enabled: true,
@@ -328,10 +377,10 @@ build_xray_server_config() { # build_xray_server_config <输出文件>
   ' >"$dest"
 }
 
-# 列出 nodes.json 中所有应监听的 Xray 内部回环端口
+# 列出 nodes.json 中所有应监听的 Xray 内部回环端口（public_port == 0）
 list_expected_xray_ports() {
   if [[ -s ${NODES_FILE:-} ]] && command -v jq >/dev/null 2>&1; then
-    jq -r '.nodes[] | select(.enabled != false and .proto != "hysteria2" and (.port // 0) > 0) | .port' "$NODES_FILE" 2>/dev/null || true
+    jq -r '.nodes[] | select(.enabled != false and .proto != "hysteria2" and (.public_port // 0) == 0 and (.port // 0) > 0) | .port' "$NODES_FILE" 2>/dev/null || true
     return 0
   fi
   local -a ports=()
@@ -352,6 +401,7 @@ apply_proxy_stack() {
   materialize_nodes_state
   ensure_protocol_tokens
   ensure_pq_keys_for_nodes
+  if [[ -x $XRAY_BIN ]]; then ensure_xray_service_unit; fi
   strategy="$(resolve_outbound_domain_strategy)"
   build_xray_server_config "$xray_tmp"
   inbound_cnt="$(jq -r '.inbounds | length' "$xray_tmp")"
@@ -397,7 +447,7 @@ apply_proxy_stack() {
       rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
       die "443 切换阶段：Nginx 未能接管公网 TCP $XRAY_PORT，已自动回滚。"
     fi
-    ok "已完成 443 端口热切换：Nginx stream 监听 :$XRAY_PORT，Xray 启用 ${inbound_cnt} 个回环入站"
+    ok "已完成 443 端口热切换：Nginx stream 监听 :$XRAY_PORT，Xray 启用 ${inbound_cnt} 个入站"
   else
     if stage_nginx_ssl_conf; then nginx_changed=1; fi
     if stage_nginx_internal_http_conf; then nginx_changed=1; fi
@@ -424,7 +474,7 @@ apply_proxy_stack() {
           rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
           die "xray 启动失败，已自动回滚。"
         fi
-        ok "xray 服务已启动（${inbound_cnt} 个回环入站）"
+        ok "xray 服务已启动（共 ${inbound_cnt} 个入站）"
       else
         ok "xray 服务已在运行，无需重启"
       fi
@@ -454,4 +504,12 @@ apply_proxy_stack() {
       die "Xray 回环端口 127.0.0.1:$p 未监听，已自动回滚。"
     fi
   done
+  if declare -F nodes_list_standalone_ports >/dev/null 2>&1; then
+    for p in $(nodes_list_standalone_ports); do
+      if ! wait_for_listener "$p" 25; then
+        rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
+        die "Xray 独立公网端口 TCP:$p 未监听，已自动回滚。"
+      fi
+    done
+  fi
 }

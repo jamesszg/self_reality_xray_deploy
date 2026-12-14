@@ -7,7 +7,7 @@
 #   3. 内置默认值（不含任何写死的个人域名或密钥）
 
 readonly PROJECT_NAME="self_reality_xray_deploy"
-readonly PROJECT_VERSION="1.0.0"
+readonly PROJECT_VERSION="1.1.0"
 readonly BUNDLE_NAME="self_reality_xray_deploy.run"
 readonly CLI_NAME="srd"
 readonly CLI_BIN="/usr/local/bin/srd"
@@ -62,12 +62,14 @@ readonly CERT_RELOAD_HOOK=/usr/local/lib/self_reality_xray_deploy/cert-reload.sh
 readonly CERT_RELOAD_CMD="$CERT_RELOAD_HOOK"
 readonly JOURNALD_CONF=/etc/systemd/journald.conf.d/99-self-reality-xray-deploy.conf
 
-# 固定内部回环端口（仅绑定 127.0.0.1；10444-10449 留给已有及新增外部大站 REALITY，避免冲突）
+# 固定内部回环端口（仅绑定 127.0.0.1；10444+ 留给回环多入站，避免冲突）
 readonly XRAY_STEAL_PORT_START=10444
 readonly XRAY_XHTTP_PORT=10451
 readonly XRAY_WS_PORT=10452
 readonly XRAY_TROJAN_PORT=10453
 readonly NGINX_INTERNAL_HTTP_PORT=8080
+# 独立公网端口适配池（全部兼容 Cloudflare HTTPS 代理端口，绕开单 443 时优先从中分配）
+readonly STANDALONE_PORT_POOL=(2053 2083 2087 2096)
 
 # 两级依赖：Stage 0 入口引导包 vs 功能组件包
 readonly BOOTSTRAP_PACKAGES=(curl ca-certificates openssl jq unzip iproute2 tar gzip procps)

@@ -333,27 +333,39 @@ resolve_outbound_domain_strategy() {
   esac
 }
 
-# 同步本机 ufw 防火墙规则（deploy 与 srd 热增删节点共用）
+# 同步本机 ufw 防火墙规则（deploy 与 srd 热增删节点共用，含独立适配端口）
 ensure_firewall() {
-  local want_hy2=0
+  local want_hy2=0 sp
+  local -a standalone_ports=()
   if declare -F nodes_has_hy2 >/dev/null 2>&1 && nodes_has_hy2; then
     want_hy2=1
   elif [[ ${ENABLE_HY2:-0} == 1 ]]; then
     want_hy2=1
   fi
+  if declare -F nodes_list_standalone_ports >/dev/null 2>&1; then
+    mapfile -t standalone_ports < <(nodes_list_standalone_ports)
+  fi
+
+  local tcp_desc="TCP 80/$XRAY_PORT"
+  for sp in "${standalone_ports[@]+"${standalone_ports[@]}"}"; do
+    [[ -n $sp ]] && tcp_desc+="/${sp}"
+  done
+  local udp_desc=""
+  (( want_hy2 )) && udp_desc=" 与 UDP $HY2_PORT"
 
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
     ufw allow 80/tcp >/dev/null
     ufw allow "$XRAY_PORT/tcp" >/dev/null
+    for sp in "${standalone_ports[@]+"${standalone_ports[@]}"}"; do
+      [[ -n $sp ]] && ufw allow "${sp}/tcp" >/dev/null
+    done
     if (( want_hy2 )); then
       ufw allow "$HY2_PORT/udp" >/dev/null
-      ok "ufw：已放行 TCP 80/$XRAY_PORT 与 UDP $HY2_PORT"
-    else
-      ok "ufw：已放行 TCP 80 和 $XRAY_PORT"
     fi
+    ok "ufw：已放行 ${tcp_desc}${udp_desc}"
   elif [[ -n "$(nft list ruleset 2>/dev/null || true)" || -n "$(iptables -S 2>/dev/null | grep -v '^-P' || true)" ]]; then
-    warn "检测到 nftables/iptables 规则；请自行确保放行 TCP 80/$XRAY_PORT$( (( want_hy2 )) && echo " 与 UDP $HY2_PORT" )。"
+    warn "检测到 nftables/iptables 规则；请自行确保放行 ${tcp_desc}${udp_desc}。"
   else
-    ok "本机未启用防火墙（若使用 GCP/AWS 等云商，请在云端安全组放行 TCP 80/$XRAY_PORT$( (( want_hy2 )) && echo " 与 UDP $HY2_PORT" )）。"
+    ok "本机未启用防火墙（若使用 GCP/AWS 等云商，请在云端安全组放行 ${tcp_desc}${udp_desc}）。"
   fi
 }

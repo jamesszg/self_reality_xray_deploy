@@ -8,6 +8,7 @@ Wants=network-online.target
 Type=simple
 User=__XRAY_USER__
 Group=__XRAY_USER__
+SupplementaryGroups=__CERT_GROUP__
 ExecStart=__XRAY_BIN__ run -config __XRAY_CONF_DIR__/config.json
 Environment=XRAY_LOCATION_ASSET=__XRAY_ASSET_DIR__
 Restart=on-failure

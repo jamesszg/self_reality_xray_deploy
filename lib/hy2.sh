@@ -54,7 +54,8 @@ install_cert_reload_hook() {
   install -d -m 755 "$(dirname "$CERT_RELOAD_HOOK")"
   render "$HERE/templates/cert-reload.sh" "$WORK_DIR/cert-reload.sh" \
     "CERT_DIR=$CERT_DIR" "CERT_DIR_DOMAIN=$CERT_DIR_DOMAIN" \
-    "CERT_FULLCHAIN=$CERT_FULLCHAIN" "CERT_PRIVKEY=$CERT_PRIVKEY" "CERT_GROUP=$CERT_GROUP"
+    "CERT_FULLCHAIN=$CERT_FULLCHAIN" "CERT_PRIVKEY=$CERT_PRIVKEY" "CERT_GROUP=$CERT_GROUP" \
+    "XRAY_CONF_DIR=$XRAY_CONF_DIR"
   if ! same_content "$WORK_DIR/cert-reload.sh" "$CERT_RELOAD_HOOK"; then
     atomic_install 755 root:root "$WORK_DIR/cert-reload.sh" "$CERT_RELOAD_HOOK"
   fi

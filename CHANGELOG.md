@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.1.0 (2026-12-14)
+
+新增「独立公网端口适配流」与三态组合兼容性校验，打通所有 Xray 合法协议组合的自由搭配、部署、导出与全链路自检。
+
+### 新增与优化
+- **三态组合兼容性校验器（`lib/nodes.sh`）**：清晰区分「协议/核心本质不支持」（硬拒绝，如 `Trojan+REALITY`、`Trojan+XHTTP`、`VMess+REALITY`、`WS+REALITY`、`Vision` 非 TCP 等）与「协议本身受 Xray 支持，但与单 443 复用架构冲突」（如 `Trojan+TCP+TLS`、`VLESS+TCP(Vision)+TLS`、`VMess+TCP+TLS` 或单 443 上已存在的同 SNI REALITY）。
+- **独立公网端口适配交互流（`2053 / 2083 / 2087 / 2096`）**：遇到架构冲突组合时，明确告知冲突原因与适配方案，允许用户确认是否强制添加为独立公网端口节点（从 Cloudflare 兼容 HTTPS 端口池 `2053 / 2083 / 2087 / 2096` 随机分配空闲端口，也支持手填自定义端口）；同时为 `srd node add` 新增 `--standalone` 与 `--port <端口>` 参数。
+- **Xray 直连监听 + 证书共享 + 抗探测与伪装回落**：
+  - `xray.service` 加入 `SupplementaryGroups=ssl-cert` 与统一续期钩子 `cert-reload.sh` 自动感知重载，免改权限无缝复用本机 ECC 证书；
+  - 独立 TLS 入站默认开启 `rejectUnknownSni: true`（裸 IP 或未知 SNI 拒握手不吐证书），经典 `VLESS/Trojan+TCP+TLS` 自动启用 `fallbacks → 127.0.0.1:8080` 伪装站回落（启用 `vlessenc` 时自动排除 `fallbacks` 防止与 Xray 冲突）；
+  - 防火墙 `ensure_firewall`、安装预检 `preflight`、`srd status`、`srd reality list`、`srd update` 均完整覆盖独立端口监听与放行提醒。
+- **全端导出与 E2E 自检全覆盖**：URI/Base64、Xray 客户端 JSON、Clash Verge/Mihomo YAML、sing-box JSON 与终端二维码无缝支持独立端口节点（自动附加 `-P<端口>` 防重名）；`verify.sh` 新增独立端口监听校验、浏览器伪装回落校验、未知 SNI 抗探测校验与真实端到端代理实测。
+
 ## v1.0.0 (2026-12-14)
 
 首个正式大版本发布：完整实现单文件、零面板、单 443 端口全协议多节点自建与全生命周期运维闭环。
