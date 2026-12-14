@@ -1,4 +1,4 @@
-# self_reality_xray_deploy `v1.1.0`
+# self_reality_xray_deploy `v1.1.1`
 
 在全新的 Debian / Ubuntu VPS 上，通过**单个自解压脚本**从 0 交互式完成初始化、网络优化、SNI 优选、多协议单 443 部署与全端客户端导出：
 
@@ -16,10 +16,10 @@
 
 ## 单文件一键部署
 
-### 方式一：稳定发布版 `v1.1.0` 下载运行（推荐）
+### 方式一：稳定发布版 `v1.1.1` 下载运行（推荐）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v1.1.0/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && chmod +x /root/self_reality_xray_deploy.run && bash /root/self_reality_xray_deploy.run
+curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v1.1.1/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && chmod +x /root/self_reality_xray_deploy.run && bash /root/self_reality_xray_deploy.run
 ```
 
 ### 方式二：主分支最新构建 / 管道直接运行（已兼容 `/dev/tty` 交互）
@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/m
 ### 非交互自动化部署
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v1.1.0/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && DOMAIN=node1.example.com ENABLE_HY2=1 ENABLE_XHTTP=1 bash /root/self_reality_xray_deploy.run --yes
+curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v1.1.1/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && DOMAIN=node1.example.com ENABLE_HY2=1 ENABLE_XHTTP=1 bash /root/self_reality_xray_deploy.run --yes
 ```
 
 ## 单 443 端口全协议架构

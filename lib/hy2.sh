@@ -165,6 +165,7 @@ EOF
         printf '    %s: "%s"\n' "$uname" "$upass"
       done < <(jq -r '.users[] | [.name, (.password // "")] | @tsv' "$USERS_FILE" 2>/dev/null || true)
     fi
+    # 注意：Go net.IPNet 匹配 IPv4 CIDR 时已自动拦截 ::ffff:<私有IPv4>；切勿写入 ::ffff:0:0/96（会被归一为 0.0.0.0/0 拦截全部 IPv4）。
     cat <<EOF
 
 masquerade:
@@ -175,16 +176,17 @@ masquerade:
 
 acl:
   inline:
+    - reject(0.0.0.0/8)
     - reject(127.0.0.0/8)
     - reject(10.0.0.0/8)
     - reject(100.64.0.0/10)
     - reject(172.16.0.0/12)
     - reject(192.168.0.0/16)
     - reject(169.254.0.0/16)
+    - reject(::/128)
     - reject(::1/128)
     - reject(fc00::/7)
     - reject(fe80::/10)
-    - reject(::ffff:0:0/96)
 EOF
   } >"$dest"
 }

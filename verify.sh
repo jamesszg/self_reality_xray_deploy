@@ -352,6 +352,7 @@ check_renewal() {
 
 _run_xray_e2e_cfg() { # _run_xray_e2e_cfg <标签> <配置文件> <socks端口>
   local label=$1 cfg=$2 socks=$3 pid='' code='' exit_ip=''
+  rm -f "$WORK_DIR/trace.txt" "$WORK_DIR/client.log"
   "$XRAY_BIN" run -c "$cfg" >"$WORK_DIR/client.log" 2>&1 &
   pid=$!
   if wait_for_listener "$socks" 75; then
@@ -382,6 +383,7 @@ _run_hy2_e2e() { # _run_hy2_e2e <u_name> <u_pass>
   [[ $hy2_host == *:* && $hy2_host != \[*\] ]] && hy2_host="[$hy2_host]"
 
   local socks cfg pid='' code='' exit_ip=''
+  rm -f "$WORK_DIR/trace.txt" "$WORK_DIR/hy2-client.log"
   socks="$(free_port_from 18080)"
   cfg="$WORK_DIR/e2e-hy2.yaml"
   cat >"$cfg" <<EOF
