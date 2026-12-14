@@ -24,6 +24,7 @@ _r='x'
 if [ "$_r" != x ] && [ -f "$0" ]; then _t="$(mktemp)" && sed 's/\r$//' -- "$0" >"$_t" && exec env _RD_SELFCLEAN=1 bash "$_t" "$@"; fi #
 set -Eeuo pipefail
 
+readonly BUNDLE_VERSION='__BUNDLE_VERSION__'
 INSTALL_DIR="${INSTALL_DIR:-/root/self_reality_xray_deploy}"
 PAYLOAD_SHA256='__PAYLOAD_SHA256__'
 WORK_DIR=''
@@ -45,8 +46,8 @@ trap on_exit EXIT
 trap 'FINISHED=1; printf "self_reality_xray_deploy.run: 第 %s 行失败：%s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
 usage() {
-  cat <<'__USAGE__'
-self_reality_xray_deploy.run —— 自建 REALITY + Xray + 伪装站单文件部署包
+  cat <<__USAGE__
+self_reality_xray_deploy.run (v${BUNDLE_VERSION}) —— 自建 REALITY + Xray + 伪装站单文件部署包
 
   bash self_reality_xray_deploy.run                        交互式一键部署（默认）
   bash self_reality_xray_deploy.run --yes                  非交互部署（读环境变量/已保存配置）
@@ -56,7 +57,7 @@ self_reality_xray_deploy.run —— 自建 REALITY + Xray + 伪装站单文件�
                                                            添加式节点管理（快捷模板 / 协议·传输·安全·特性自由搭配）
   bash self_reality_xray_deploy.run show [用户]            打印全部协议分享链接与订阅地址（不含私钥）
   bash self_reality_xray_deploy.run qr [all|<关键词>]      打印终端二维码
-  bash self_reality_xray_deploy.run export [all|uri|b64|xray|clash|singbox] [用户]
+  bash self_reality_xray_deploy.run export [all|uri|b64|xray|clash|singbox|<ID>] [用户]
                                                            生成/输出全协议客户端配置
   bash self_reality_xray_deploy.run user <list|add|del>    多用户管理（自动同步 Xray + Hy2 + 订阅）
   bash self_reality_xray_deploy.run reality <list|add|del|test>
@@ -65,6 +66,12 @@ self_reality_xray_deploy.run —— 自建 REALITY + Xray + 伪装站单文件�
                                                            热开关协议模块或后量子实验选项
   bash self_reality_xray_deploy.run site [status|set ...]  热切换伪装站模式（proxy/tool/custom/minimal）
   bash self_reality_xray_deploy.run sub <on|off|rotate|url> 管理高熵路径静态聚合订阅
+  bash self_reality_xray_deploy.run update [all|xray|hy2|geo] [--check]
+                                                           安全热升级核心与 geo 规则库（含失败自动回滚）
+  bash self_reality_xray_deploy.run backup [文件] [--encrypt]
+                                                           全量归档备份多节点/多用户/密钥（支持口令加密）
+  bash self_reality_xray_deploy.run restore <文件> [--force] [--apply]
+                                                           无缝换机恢复全量状态（加 --apply 一键拉起服务）
   bash self_reality_xray_deploy.run log [xray|nginx|hy2] [-f] 查看最近请求/运行日志（保留 3 天）
   bash self_reality_xray_deploy.run sni-test [参数...]     在线运行 SNI-TLS-test 测速优选
   bash self_reality_xray_deploy.run optimize [参数...]     在线运行 vps_optimize 初始化与 BBR
@@ -73,6 +80,7 @@ self_reality_xray_deploy.run —— 自建 REALITY + Xray + 伪装站单文件�
   bash self_reality_xray_deploy.run export-credentials     打印本机 UUID / 密钥 / short_id（保密！）
   bash self_reality_xray_deploy.run import-credentials [--force] 文件
                                                            沿用导出的凭据用于跨机迁移
+  bash self_reality_xray_deploy.run version                查看部署包版本
 
 以 root 在 Debian / Ubuntu 上运行。脚本会释放到 /root/self_reality_xray_deploy（可用 INSTALL_DIR 覆盖），
 部署完成后会自动安装全局短命令 srd（别名 rd）。
@@ -149,12 +157,13 @@ parse_command() {
     --yes | --ask | -y) BUNDLE_SCRIPT=deploy; set -- "$cmd" "$@" ;;
     verify) BUNDLE_SCRIPT=verify ;;
     uninstall | remove) BUNDLE_SCRIPT=uninstall ;;
-    status | node | nodes | show | links | qr | export | user | users | reality | proto | protocol | site | sub | subscription | log | logs | sni-test | sni | optimize | vps-optimize)
+    status | node | nodes | show | links | qr | export | user | users | reality | proto | protocol | site | sub | subscription | update | upgrade | backup | restore | log | logs | sni-test | sni | optimize | vps-optimize)
       BUNDLE_SCRIPT=srd
       set -- "$cmd" "$@"
       ;;
     export-credentials) need_root; cmd_export_credentials; FINISHED=1; exit 0 ;;
     import-credentials) need_root; cmd_import_credentials "$@"; FINISHED=1; exit 0 ;;
+    version | -v | --version) printf 'self_reality_xray_deploy v%s\n' "$BUNDLE_VERSION"; FINISHED=1; exit 0 ;;
     help | -h | --help) usage; FINISHED=1; exit 0 ;;
     -*) usage >&2; fail "未知选项 “$cmd”" ;;
     *) usage >&2; fail "未知命令 “$cmd”" ;;

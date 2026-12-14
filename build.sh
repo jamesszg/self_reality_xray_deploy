@@ -45,9 +45,12 @@ tar -C "$ROOT" \
   --owner=0 --group=0 --numeric-owner \
   -czf "$WORK/payload.tgz" .
 sha="$(sha256sum "$WORK/payload.tgz" | awk '{print $1}')"
+ver="$(sed -nE 's/^readonly PROJECT_VERSION="([^"]+)"$/\1/p' "$ROOT/config.sh" | head -n 1)"
+[[ -n $ver ]] || ver="dev"
 
 # 按占位符拼接 launcher.sh 与 base64 编码的 payload.tgz
-awk '/^# __PAYLOAD_GOES_HERE__$/ { exit } { print }' "$TEMPLATE" | sed -e "s|__PAYLOAD_SHA256__|$sha|" >"$WORK/part1"
+awk '/^# __PAYLOAD_GOES_HERE__$/ { exit } { print }' "$TEMPLATE" \
+  | sed -e "s|__PAYLOAD_SHA256__|$sha|" -e "s|__BUNDLE_VERSION__|$ver|" >"$WORK/part1"
 awk 'f { print } /^# __PAYLOAD_GOES_HERE__$/ { f = 1 }' "$TEMPLATE" >"$WORK/part2"
 mkdir -p "$(dirname "$OUT")"
 {

@@ -18,6 +18,8 @@ links.txt
 links.b64
 
 # 临时文件与备份
+srd-backup-*.tar.gz
+srd-backup-*.tar.gz.enc
 *.tmp
 *.tmp.*
 *.bak

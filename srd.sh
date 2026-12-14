@@ -34,32 +34,38 @@ source "$HERE/lib/xray.sh"
 source "$HERE/lib/hy2.sh"
 # shellcheck source=lib/export.sh
 source "$HERE/lib/export.sh"
+# shellcheck source=lib/ops.sh
+source "$HERE/lib/ops.sh"
 
 WORK_DIR="$(mktemp -d /tmp/srd-cli.XXXXXX)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 usage() {
   cat <<EOF
-${CLI_NAME}（${PROJECT_NAME} 日常运维命令行）
+${CLI_NAME}（${PROJECT_NAME} v${PROJECT_VERSION} 日常运维命令行）
 
 用法：
   ${CLI_NAME} status                              查看服务、端口、BBR、证书天数、节点清单与用户总览
   ${CLI_NAME} node <list|add|del|builder> [...]   添加式节点管理（快捷模板 / 自由搭配协议·传输·安全·特性）
   ${CLI_NAME} show [用户名]                       打印全部启用节点的分享链接与订阅地址（不含私钥）
   ${CLI_NAME} qr [ip|domain|all|<关键词>] [用户]  终端输出扫码二维码（默认主节点）
-  ${CLI_NAME} export [all|uri|b64|xray|clash|singbox] [用户]
+  ${CLI_NAME} export [all|uri|b64|xray|clash|singbox|<ID>] [用户]
                                                   导出全协议客户端配置
   ${CLI_NAME} user <list|add|del> [用户名]        多用户管理（自动同步 Xray + Hysteria2 + 订阅）
   ${CLI_NAME} reality <list|add|del|test> [...]   管理外部大站 REALITY（同走 TCP ${XRAY_PORT}）
   ${CLI_NAME} proto <list|enable|disable|pq> ...  快捷开关常用协议（hy2/xhttp/ws-vless/ws-vmess/trojan/grpc/pq）
   ${CLI_NAME} site [status|set <模式> [目标]]     查看或热切换伪装站模式（proxy/tool/custom/minimal）
   ${CLI_NAME} sub <on|off|rotate|url> [用户]      开关或轮换高熵路径静态聚合订阅
+  ${CLI_NAME} update [all|xray|hy2|geo] [--check] 安全热升级核心与 geo 规则库（含校验与失败自动回滚）
+  ${CLI_NAME} backup [输出文件] [--encrypt]       全量归档备份全部节点、多用户与密钥（可选口令加密）
+  ${CLI_NAME} restore <归档> [--force] [--apply]  恢复全量备份用于无缝换机（加 --apply 一键拉起服务）
   ${CLI_NAME} log [xray|nginx|hy2] [-f]           查看最近 3 天请求/运行日志（-f 实时跟踪）
   ${CLI_NAME} sni-test [参数...]                  在线运行 SNI-TLS-test_forked 优选 REALITY 域名
   ${CLI_NAME} optimize [参数...]                  在线运行 vps_optimize 初始化与 BBR 优化
   ${CLI_NAME} verify [--no-e2e]                   全链路健康、多协议与抗探测校验
   ${CLI_NAME} deploy [--yes|--ask]                重新运行交互式/幂等部署流程
   ${CLI_NAME} uninstall [--purge] [--yes]         卸载部署内容
+  ${CLI_NAME} version                             显示当前工程版本
   ${CLI_NAME} help                                显示本帮助
 EOF
 }
@@ -632,12 +638,16 @@ main() {
     proto | protocol) cmd_proto "$@" ;;
     site) cmd_site "$@" ;;
     sub | subscription) cmd_sub "$@" ;;
+    update | upgrade) cmd_update "$@" ;;
+    backup) cmd_backup "$@" ;;
+    restore) cmd_restore "$@" ;;
     log | logs) cmd_log "$@" ;;
     sni-test | sni) need_root; run_sni_tls_test "$@" ;;
     optimize | vps-optimize) need_root; run_vps_optimize "$@" ;;
     verify) exec bash "$HERE/verify.sh" "$@" ;;
     deploy | install) exec bash "$HERE/deploy.sh" "$@" ;;
     uninstall | remove) exec bash "$HERE/uninstall.sh" "$@" ;;
+    version | -v | --version) printf '%s v%s\n' "$PROJECT_NAME" "$PROJECT_VERSION" ;;
     help | -h | --help) usage ;;
     *) usage >&2; die "未知子命令：$cmd" ;;
   esac
