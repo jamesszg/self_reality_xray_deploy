@@ -1,4 +1,4 @@
-# self_reality_xray_deploy `v1.1.1`
+# self_reality_xray_deploy `v1.2.0`
 
 在全新的 Debian / Ubuntu VPS 上，通过**单个自解压脚本**从 0 交互式完成初始化、网络优化、SNI 优选、多协议单 443 部署与全端客户端导出：
 
@@ -11,15 +11,15 @@
      - 支持联动 [jamesszg/SNI-TLS-test_forked](https://github.com/jamesszg/SNI-TLS-test_forked) 在线优选外部大站 REALITY（单 TCP 443 无损 SNI 分流）；
      - 支持 `Hysteria2`（UDP 443 QUIC 晚高峰提速，共享 `ssl-cert` ECC 证书 + `127.0.0.1:8080` 内部伪装反代 + 私有/映射 IPv6 ACL 防护 + 二进制 SHA-256 校验）；
      - **可选后量子安全**：`VLESS Encryption (ML-KEM-768)` / `ML-DSA-65` 签名（自偷与外部大站证书链 `< 3500B` 时自动平滑降级为 `vlessenc` 防静默失败；标准 Clash/sing-box 导出自动过滤后量子条目以保持兼容）；
-   - **4 种去同质化伪装站模式**：反代精选真实站点（文档/博客/公版名著库 + HTTP/2 头清洗 + 502 自动降级到本地页）、纯静态开发者工具站、自定义目录/Git 仓库、动态化极简博客；
+   - **4 种去同质化伪装站模式**：反代精选真实站点（文档/博客/公版名著库 + HTTP/2 头清洗 + 502 自动降级到本地页）、纯静态开发者工具站（内置 JSON/Base64/URL/时间戳/UUID 与纯离线 ISO 18004 二维码生成器，支持超长链接粘贴即生成与 PNG 下载）、自定义目录/Git 仓库、动态化极简博客；
    - **多用户管理 + 高熵路径静态聚合订阅 + 4 类客户端一键导出（v2rayN / Shadowrocket / Clash Verge(Mihomo) / sing-box）+ 终端二维码 + 安全热升级与无缝换机备份恢复**。
 
 ## 单文件一键部署
 
-### 方式一：稳定发布版 `v1.1.1` 下载运行（推荐）
+### 方式一：稳定发布版 `v1.2.0` 下载运行（推荐）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v1.1.1/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && chmod +x /root/self_reality_xray_deploy.run && bash /root/self_reality_xray_deploy.run
+curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v1.2.0/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && chmod +x /root/self_reality_xray_deploy.run && bash /root/self_reality_xray_deploy.run
 ```
 
 ### 方式二：主分支最新构建 / 管道直接运行（已兼容 `/dev/tty` 交互）
@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/m
 ### 非交互自动化部署
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v1.1.1/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && DOMAIN=node1.example.com ENABLE_HY2=1 ENABLE_XHTTP=1 bash /root/self_reality_xray_deploy.run --yes
+curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v1.2.0/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && DOMAIN=node1.example.com ENABLE_HY2=1 ENABLE_XHTTP=1 bash /root/self_reality_xray_deploy.run --yes
 ```
 
 ## 单 443 端口全协议架构

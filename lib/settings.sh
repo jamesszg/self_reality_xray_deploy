@@ -299,7 +299,7 @@ format_protocol_summary() {
 prompt_site_settings() {
   printf '\n%s\n' "-- 伪装站模式 --"
   printf '%s\n' "  1) 反向代理真实站点（默认推荐：内置文档/博客/公版名著站 + 502 自动降级到本地页）"
-  printf '%s\n' "  2) 纯静态开发者实用工具站（零外部依赖，JSON/Base64/时间戳/UUID，按域名动态命名）"
+  printf '%s\n' "  2) 纯静态开发者实用工具站（零外部依赖，JSON/Base64/时间戳/UUID/离线二维码生成，按域名动态命名）"
   printf '%s\n' "  3) 自定义本地目录或 Git 静态仓库"
   printf '%s\n' "  4) 动态化极简博客（按主域名自动生成站名，杜绝多机撞脸）"
 
