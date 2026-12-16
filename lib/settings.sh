@@ -36,6 +36,16 @@ check_optional_domain() {
   check_domain "$1"
 }
 
+check_optional_node_prefix() {
+  local v="${1:-}"
+  [[ -z $v ]] && return 0
+  v="${v%-}"
+  [[ -n $v && $v =~ ^[A-Za-z0-9._-]{1,32}$ ]] || {
+    printf '  ✗ “%s”不是有效的节点别名头（支持 1–32 位字母、数字、连字符 -、下划线 _ 或点 .，例如 myhk）\n' "$1" >&2
+    return 1
+  }
+}
+
 check_port() {
   if [[ ! $1 =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$1 > 65535 )); then
     printf '  ✗ “%s”不是有效端口（1–65535 的数字）\n' "$1" >&2
@@ -210,6 +220,7 @@ validate_settings() {
   WS_MODE="${WS_MODE,,}"
   PQ_MODE="${PQ_MODE,,}"
   SITE_MODE="${SITE_MODE,,}"
+  NODE_NAME_PREFIX="${NODE_NAME_PREFIX%-}"
   [[ -n $CDN_DOMAIN && $CDN_DOMAIN == "$DOMAIN" ]] && CDN_DOMAIN=''
 
   local ok=1
@@ -234,6 +245,7 @@ validate_settings() {
   check_pq_mode "$PQ_MODE" || ok=0
   check_site_mode "$SITE_MODE" || ok=0
   check_bool01 "$ENABLE_SUB" || ok=0
+  check_optional_node_prefix "$NODE_NAME_PREFIX" || ok=0
   check_ca "$ACME_CA" || ok=0
   check_keylength "$CERT_KEYLENGTH" || ok=0
   check_fingerprint "$XRAY_FINGERPRINT" || ok=0
@@ -412,8 +424,8 @@ prompt_settings() {
     printf '%s\n' "检测到已保存配置："
     printf '  · 主域名：%s%s | 入口端口：%s | 伪装站：%s\n' \
       "$DOMAIN" "${CDN_DOMAIN:+ (CDN: $CDN_DOMAIN)}" "$XRAY_PORT" "$SITE_MODE"
-    printf '  · 协议栈：%s | 拦截 BT：%s | 静态订阅：%s\n' \
-      "$(format_protocol_summary)" "$( (( BLOCK_BITTORRENT )) && echo 是 || echo 否 )" "$( (( ENABLE_SUB )) && echo 开 || echo 关 )"
+    printf '  · 协议栈：%s | 拦截 BT：%s | 静态订阅：%s | 节点别名头：%s\n' \
+      "$(format_protocol_summary)" "$( (( BLOCK_BITTORRENT )) && echo 是 || echo 否 )" "$( (( ENABLE_SUB )) && echo 开 || echo 关 )" "${NODE_NAME_PREFIX:-无}"
     if ask_yn "直接沿用上次配置？[Y/n] " y; then
       validate_settings
       load_settings
@@ -433,7 +445,25 @@ prompt_settings() {
   prompt_protocol_matrix
   prompt_site_settings
 
-  printf '\n%s\n' "-- 订阅与高级选项 --"
+  printf '\n%s\n' "-- 节点别名、订阅与高级选项 --"
+  printf '%s\n' "  可为所有分享链接 / 二维码 / Clash / sing-box 节点名称添加统一别名头（例如输入 myhk → myhk-Reality-...）。"
+  local pfx_in=''
+  while :; do
+    prompt_input pfx_in "请输入节点别名头 [回车 = ${NODE_NAME_PREFIX:-不添加}，none = 清空]："
+    if [[ -z $pfx_in ]]; then
+      break
+    elif [[ ${pfx_in,,} == none || $pfx_in == - ]]; then
+      NODE_NAME_PREFIX=''
+      break
+    else
+      pfx_in="${pfx_in%-}"
+      if check_optional_node_prefix "$pfx_in"; then
+        NODE_NAME_PREFIX="$pfx_in"
+        break
+      fi
+    fi
+  done
+
   if [[ ${ENABLE_SUB:-0} == 1 ]]; then
     if ask_yn "是否开启高熵随机路径静态聚合订阅（Clash/Base64/sing-box 一键拉取）？[Y/n] " y; then ENABLE_SUB=1; else ENABLE_SUB=0; fi
   else

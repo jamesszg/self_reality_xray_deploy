@@ -66,6 +66,7 @@ self_reality_xray_deploy.run (v${BUNDLE_VERSION}) —— 自建 REALITY + Xray +
                                                            热开关协议模块或后量子实验选项
   bash self_reality_xray_deploy.run site [status|set ...]  热切换伪装站模式（proxy/tool/custom/minimal）
   bash self_reality_xray_deploy.run sub <on|off|rotate|url> 管理高熵路径静态聚合订阅
+  bash self_reality_xray_deploy.run prefix [前缀|none]     设置或清空分享链接统一节点别名头
   bash self_reality_xray_deploy.run update [all|xray|hy2|singbox|geo] [--check]
                                                            安全热升级核心与 geo 规则库（含失败自动回滚）
   bash self_reality_xray_deploy.run backup [文件] [--encrypt]
@@ -158,7 +159,7 @@ parse_command() {
     --yes | --ask | -y) BUNDLE_SCRIPT=deploy; set -- "$cmd" "$@" ;;
     verify) BUNDLE_SCRIPT=verify ;;
     uninstall | remove) BUNDLE_SCRIPT=uninstall ;;
-    status | node | nodes | show | links | qr | export | user | users | reality | proto | protocol | site | sub | subscription | update | upgrade | backup | restore | log | logs | sni-test | sni | optimize | vps-optimize)
+    status | node | nodes | show | links | qr | export | user | users | reality | proto | protocol | site | sub | subscription | prefix | alias | update | upgrade | backup | restore | log | logs | sni-test | sni | optimize | vps-optimize)
       BUNDLE_SCRIPT=srd
       set -- "$cmd" "$@"
       ;;

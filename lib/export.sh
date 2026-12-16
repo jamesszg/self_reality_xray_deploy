@@ -14,29 +14,32 @@ _format_uri_host() {
   if [[ $1 == *:* && $1 != \[*\] ]]; then printf '[%s]' "$1"; else printf '%s' "$1"; fi
 }
 
-# 生成唯一、可读的客户端节点显示名称（保证多引擎多节点及独立端口节点在 Clash / sing-box 中绝不重名）
+# 生成唯一、可读的客户端节点显示名称（支持可选全局 NODE_NAME_PREFIX 别名头，保证在各客户端中绝不重名）
 _node_remark_base() { # <id> <proto> <transport> <security> <feature> <sni> [pub_port=0] [engine=""]
   local id=$1 proto=$2 transport=$3 security=$4 feature=$5 sni=$6 pub_port="${7:-0}" engine="${8:-}"
-  local prefix="${DOMAIN%%.*}" pq_sfx='' port_sfx='' eng_sfx='' tr_tag=''
+  local prefix="${DOMAIN%%.*}" pq_sfx='' port_sfx='' eng_sfx='' tr_tag='' head_pfx=''
+  local user_pfx="${NODE_NAME_PREFIX:-}"
+  user_pfx="${user_pfx%-}"
+  [[ -n $user_pfx ]] && head_pfx="${user_pfx}-"
   [[ $feature == *vlessenc* || $feature == *mldsa65* ]] && pq_sfx='-PQ'
   if (( pub_port > 0 )); then port_sfx="-P${pub_port}"; fi
   [[ $engine == sing-box && $proto == vless ]] && eng_sfx='-SB'
 
   case $proto in
     hysteria2)
-      printf 'Hysteria2-%s\n' "$prefix"
+      printf '%sHysteria2-%s\n' "$head_pfx" "$prefix"
       return 0
       ;;
     tuic)
-      printf 'TUIC5-%s-%s%s\n' "$prefix" "$id" "$port_sfx"
+      printf '%sTUIC5-%s-%s%s\n' "$head_pfx" "$prefix" "$id" "$port_sfx"
       return 0
       ;;
     anytls)
-      printf 'AnyTLS-%s-%s%s\n' "${sni%%.*}" "$id" "$port_sfx"
+      printf '%sAnyTLS-%s-%s%s\n' "$head_pfx" "${sni%%.*}" "$id" "$port_sfx"
       return 0
       ;;
     shadowtls)
-      printf 'ShadowTLS-%s-%s%s\n' "$sni" "$id" "$port_sfx"
+      printf '%sShadowTLS-%s-%s%s\n' "$head_pfx" "$sni" "$id" "$port_sfx"
       return 0
       ;;
   esac
@@ -52,16 +55,16 @@ _node_remark_base() { # <id> <proto> <transport> <security> <feature> <sni> [pub
   case $security in
     reality-self)
       if [[ $transport == tcp ]]; then
-        printf 'Reality-Self-%s%s%s%s\n' "$prefix" "$eng_sfx" "$pq_sfx" "$port_sfx"
+        printf '%sReality-Self-%s%s%s%s\n' "$head_pfx" "$prefix" "$eng_sfx" "$pq_sfx" "$port_sfx"
       else
-        printf 'Reality-Self-%s-%s%s%s%s\n' "$tr_tag" "$prefix" "$eng_sfx" "$pq_sfx" "$port_sfx"
+        printf '%sReality-Self-%s-%s%s%s%s\n' "$head_pfx" "$tr_tag" "$prefix" "$eng_sfx" "$pq_sfx" "$port_sfx"
       fi
       ;;
     reality-steal)
       if [[ $transport == tcp ]]; then
-        printf 'Reality-%s%s%s%s\n' "$sni" "$eng_sfx" "$pq_sfx" "$port_sfx"
+        printf '%sReality-%s%s%s%s\n' "$head_pfx" "$sni" "$eng_sfx" "$pq_sfx" "$port_sfx"
       else
-        printf 'Reality-%s-%s%s%s%s\n' "$tr_tag" "$sni" "$eng_sfx" "$pq_sfx" "$port_sfx"
+        printf '%sReality-%s-%s%s%s%s\n' "$head_pfx" "$tr_tag" "$sni" "$eng_sfx" "$pq_sfx" "$port_sfx"
       fi
       ;;
     *)
@@ -72,7 +75,7 @@ _node_remark_base() { # <id> <proto> <transport> <security> <feature> <sni> [pub
         trojan) p_tag='Trojan' ;;
         *) p_tag="${proto^^}" ;;
       esac
-      printf '%s-%s-%s-%s%s%s\n' "$p_tag" "$tr_tag" "$prefix" "$id" "$pq_sfx" "$port_sfx"
+      printf '%s%s-%s-%s-%s%s%s\n' "$head_pfx" "$p_tag" "$tr_tag" "$prefix" "$id" "$pq_sfx" "$port_sfx"
       ;;
   esac
 }
@@ -750,8 +753,12 @@ write_singbox_json() { # <输出文件> <primary_addr> <u_name> <u_uuid> <u_sid>
   fi
   [[ -s ${NODES_FILE:-} ]] && nodes_json="$(cat "$NODES_FILE")"
 
+  local user_pfx="${NODE_NAME_PREFIX:-}"
+  user_pfx="${user_pfx%-}"
+
   jq -n \
     --arg server "$primary_addr" --arg domain "$DOMAIN" --arg tls_host "$tls_host" --arg prefix "$prefix" \
+    --arg name_prefix "$user_pfx" \
     --argjson port "$XRAY_PORT" --argjson hy2_port "$HY2_PORT" \
     --arg uname "$u_name" --arg uuid "$u_uuid" --arg sid "$u_sid" --arg pass "$u_pass" \
     --arg fp "$XRAY_FINGERPRINT" --arg pbk "$PUBLIC_KEY" \
@@ -766,20 +773,23 @@ write_singbox_json() { # <输出文件> <primary_addr> <u_name> <u_uuid> <u_sid>
       elif . == "vmess" then "VMess"
       elif . == "trojan" then "Trojan"
       else ascii_upcase end;
-    def node_tag($prefix):
+    def node_tag($prefix; $npfx):
+      (if $npfx != "" then ($npfx + "-") else "" end) as $hpfx |
       (if (.public_port // 0) > 0 then ("-P" + (.public_port | tostring)) else "" end) as $psfx |
       (if ((.engine // "") == "sing-box" and .proto == "vless") then "-SB" else "" end) as $esfx |
-      if .proto == "hysteria2" then ("Hysteria2-" + $prefix)
-      elif .proto == "tuic" then ("TUIC5-" + $prefix + "-" + (.id // "") + $psfx)
-      elif .proto == "anytls" then ("AnyTLS-" + (((.sni // $prefix) | split(".")[0])) + "-" + (.id // "") + $psfx)
-      elif .proto == "shadowtls" then ("ShadowTLS-" + (.sni // "") + "-" + (.id // "") + $psfx)
-      elif .security == "reality-self" then
-        ((if .transport == "tcp" then ("Reality-Self-" + $prefix) else ("Reality-Self-" + (.transport | tr_label) + "-" + $prefix) end) + $esfx + $psfx)
-      elif .security == "reality-steal" then
-        ((if .transport == "tcp" then ("Reality-" + (.sni // "")) else ("Reality-" + (.transport | tr_label) + "-" + (.sni // "")) end) + $esfx + $psfx)
-      else
-        ((.proto | proto_label) + "-" + (.transport | tr_label) + "-" + $prefix + "-" + (.id // "") + $psfx)
-      end;
+      $hpfx + (
+        if .proto == "hysteria2" then ("Hysteria2-" + $prefix)
+        elif .proto == "tuic" then ("TUIC5-" + $prefix + "-" + (.id // "") + $psfx)
+        elif .proto == "anytls" then ("AnyTLS-" + (((.sni // $prefix) | split(".")[0])) + "-" + (.id // "") + $psfx)
+        elif .proto == "shadowtls" then ("ShadowTLS-" + (.sni // "") + "-" + (.id // "") + $psfx)
+        elif .security == "reality-self" then
+          ((if .transport == "tcp" then ("Reality-Self-" + $prefix) else ("Reality-Self-" + (.transport | tr_label) + "-" + $prefix) end) + $esfx + $psfx)
+        elif .security == "reality-steal" then
+          ((if .transport == "tcp" then ("Reality-" + (.sni // "")) else ("Reality-" + (.transport | tr_label) + "-" + (.sni // "")) end) + $esfx + $psfx)
+        else
+          ((.proto | proto_label) + "-" + (.transport | tr_label) + "-" + $prefix + "-" + (.id // "") + $psfx)
+        end
+      );
 
     (
       ($nodes_obj.nodes // [])
@@ -792,7 +802,7 @@ write_singbox_json() { # <输出文件> <primary_addr> <u_name> <u_uuid> <u_sid>
         ))
       | map(
           . as $n |
-          ($n | node_tag($prefix)) as $tag |
+          ($n | node_tag($prefix; $name_prefix)) as $tag |
           (if ($n.sni // "") != "" then $n.sni elif ($n.transport == "tcp" or $n.proto == "tuic" or $n.proto == "anytls") then $domain else $tls_host end) as $nsni |
           (if ($n.public_port // 0) > 0 then $n.public_port else $port end) as $eport |
           if $n.proto == "hysteria2" then {

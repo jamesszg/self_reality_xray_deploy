@@ -1,4 +1,4 @@
-# self_reality_xray_deploy `v2.0.1`
+# self_reality_xray_deploy `v2.1.0`
 
 在全新的 Debian / Ubuntu VPS 上，通过**单个自解压脚本**从 0 交互式完成初始化、网络优化、SNI 优选、**三引擎并存（Xray-core + Hysteria2 + sing-box）**、单 443 端口全协议部署与全端客户端导出：
 
@@ -18,10 +18,10 @@
 
 ## 单文件一键部署
 
-### 方式一：稳定发布版 `v2.0.1` 下载运行（推荐）
+### 方式一：稳定发布版 `v2.1.0` 下载运行（推荐）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v2.0.1/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && chmod +x /root/self_reality_xray_deploy.run && bash /root/self_reality_xray_deploy.run
+curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v2.1.0/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && chmod +x /root/self_reality_xray_deploy.run && bash /root/self_reality_xray_deploy.run
 ```
 
 ### 方式二：主分支最新构建 / 管道直接运行（已兼容 `/dev/tty` 交互）
@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/m
 ### 非交互自动化部署
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v2.0.1/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && DOMAIN=node1.example.com ENABLE_HY2=1 ENABLE_XHTTP=1 bash /root/self_reality_xray_deploy.run --yes
+curl -fsSL https://raw.githubusercontent.com/jamesszg/self_reality_xray_deploy/v2.1.0/dist/self_reality_xray_deploy.run -o /root/self_reality_xray_deploy.run && DOMAIN=node1.example.com ENABLE_HY2=1 ENABLE_XHTTP=1 bash /root/self_reality_xray_deploy.run --yes
 ```
 
 ## 三引擎单 443 全协议架构
@@ -75,6 +75,7 @@ Internet
 | `srd proto <list\|enable\|disable\|pq> ...` | 快捷开关常用协议（`hy2`/`xhttp`/`ws-vless`/`ws-vmess`/`trojan`/`grpc-vless`/`grpc-trojan`/`pq`） |
 | `srd site [status\|set <proxy\|tool\|custom\|minimal> [目标]]` | 热切换伪装站模式 |
 | `srd sub <on\|off\|rotate\|url> [用户]` | 开关或轮换高熵路径静态聚合订阅 |
+| `srd prefix [前缀\|none]` | 查看、设置或清空全部节点分享链接/订阅的统一别名头（如 `myhk` → `myhk-Reality-...`） |
 | `srd update [all\|xray\|hy2\|singbox\|geo] [--check]` | 安全热升级 Xray / Hysteria2 / sing-box / `geo*.dat`（官方 SHA-256 校验，失败自动回滚旧二进制） |
 | `srd backup [输出文件] [--encrypt]` | 全量归档备份全部节点、多用户、密钥与订阅配置（可选 AES-256-CBC PBKDF2 口令加密） |
 | `srd restore <归档> [--force] [--apply]` | 在本机或全新 VPS 上恢复全量状态，加 `--apply` 一步完成换机拉起 |

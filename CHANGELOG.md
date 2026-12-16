@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.1.0 (2026-12-16)
+
+新增分享链接/订阅节点统一别名头（`NODE_NAME_PREFIX`）交互配置与热修改命令。
+
+### 新增
+- **交互式别名头配置（`lib/settings.sh`、`config.sh`）**：在确认开始自动部署前，支持可选输入统一节点别名头（如 `myhk`，留空不加、`none` 清空），持久化保存在 `settings.env` 并随备份无缝迁移；非交互部署也支持环境变量 `NODE_NAME_PREFIX=...`。
+- **全格式一致命名（`lib/export.sh`）**：所有分享链接（URI / Base64 / 二维码）、Clash Verge/Mihomo YAML 与 sing-box JSON 节点名称均自动统一前置 `<别名头>-`（如 `myhk-Reality-ani-com.hk`、`myhk-AnyTLS-...`、`myhk-TUIC5-...`）。
+- **日常快捷命令（`srd prefix`）**：支持 `srd prefix <新前缀|none>` 随时修改或清空节点别名头并立即刷新全端导出与静态订阅。
+
 ## v2.0.1 (2026-12-16)
 
 热修复交互式添加外部大站 REALITY / ShadowTLS 时因 Bash 局部变量遮蔽导致 `sni` 为空的问题。

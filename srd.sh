@@ -58,6 +58,7 @@ ${CLI_NAME}（${PROJECT_NAME} v${PROJECT_VERSION} 日常运维命令行）
   ${CLI_NAME} proto <list|enable|disable|pq> ...  快捷开关常用协议（hy2/xhttp/ws-vless/ws-vmess/trojan/grpc/pq）
   ${CLI_NAME} site [status|set <模式> [目标]]     查看或热切换伪装站模式（proxy/tool/custom/minimal）
   ${CLI_NAME} sub <on|off|rotate|url> [用户]      开关或轮换高熵路径静态聚合订阅
+  ${CLI_NAME} prefix [新前缀|none]                查看、设置或清空全部节点分享链接统一别名头
   ${CLI_NAME} update [all|xray|hy2|singbox|geo] [--check] 安全热升级核心与 geo 规则库（含校验与失败自动回滚）
   ${CLI_NAME} backup [输出文件] [--encrypt]       全量归档备份全部节点、多用户与密钥（可选口令加密）
   ${CLI_NAME} restore <归档> [--force] [--apply]  恢复全量备份用于无缝换机（加 --apply 一键拉起服务）
@@ -125,7 +126,7 @@ cmd_status() {
   printf '  已启用节点数   : %s 个（外部大站 REALITY/ShadowTLS: %s 个）\n' "$node_cnt" "$steal_cnt"
   printf '  协议栈摘要     : %s\n' "$(format_protocol_summary)"
   printf '  伪装站模式     : %s%s\n' "$SITE_MODE" "$( [[ $SITE_MODE == proxy ]] && echo " → $SITE_PROXY_URL" || true )"
-  printf '  多用户 / 订阅  : %s 位用户 | 静态订阅：%s\n' "$u_cnt" "$( (( ENABLE_SUB )) && echo "开启" || echo "关闭" )"
+  printf '  多用户 / 订阅  : %s 位用户 | 静态订阅：%s%s\n' "$u_cnt" "$( (( ENABLE_SUB )) && echo "开启" || echo "关闭" )" "${NODE_NAME_PREFIX:+ | 别名头: $NODE_NAME_PREFIX}"
   printf '  核心版本       : Xray %s | Hysteria2 %s | sing-box %s\n' "${xver:-未装}" "${hver:-未装}" "${sver:-未装}"
   printf '  拥塞控制/队列  : %s / %s\n' "$cc" "$qdisc"
 
@@ -701,6 +702,32 @@ cmd_sub() {
   esac
 }
 
+cmd_prefix() {
+  need_root
+  require_deployed_creds
+  if (($# == 0)); then
+    printf '当前节点分享链接别名头：%s\n' "${NODE_NAME_PREFIX:-（未设置）}"
+    printf '%s\n' "${C_DIM}设置示例：${CLI_NAME} prefix myhk  |  清空：${CLI_NAME} prefix none${C_RESET}"
+    return 0
+  fi
+  local val="$1"
+  if [[ ${val,,} == none || $val == - ]]; then
+    NODE_NAME_PREFIX=''
+  else
+    val="${val%-}"
+    check_optional_node_prefix "$val" || exit 1
+    NODE_NAME_PREFIX="$val"
+  fi
+  save_settings
+  load_settings
+  generate_all_client_exports
+  if [[ -n $NODE_NAME_PREFIX ]]; then
+    ok "已设置节点别名头为 “${NODE_NAME_PREFIX}”（导出名称如 ${NODE_NAME_PREFIX}-Reality-...），全部链接/二维码/订阅已刷新"
+  else
+    ok "已清空节点别名头，全部链接/二维码/订阅已刷新"
+  fi
+}
+
 cmd_log() {
   local target='xray' follow=0 arg
   for arg in "$@"; do
@@ -747,6 +774,7 @@ main() {
     proto | protocol) cmd_proto "$@" ;;
     site) cmd_site "$@" ;;
     sub | subscription) cmd_sub "$@" ;;
+    prefix | alias) cmd_prefix "$@" ;;
     update | upgrade) cmd_update "$@" ;;
     backup) cmd_backup "$@" ;;
     restore) cmd_restore "$@" ;;
