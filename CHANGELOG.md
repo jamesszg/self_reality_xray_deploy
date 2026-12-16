@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.0.1 (2026-12-16)
+
+热修复交互式添加外部大站 REALITY / ShadowTLS 时因 Bash 局部变量遮蔽导致 `sni` 为空的问题。
+
+### 修复
+- **消除 `printf -v` 局部变量遮蔽（`lib/nodes.sh`）**：将 `_prompt_external_steal_sni`、`_prompt_standalone_adaptation`、`_prompt_anytls_node_flow`、`_prompt_tuic_node_flow`、`_prompt_shadowtls_node_flow` 内部局部变量统一改为双下划线前缀，修复调用方传入同名 `sni` 变量时无法回写导致 `nodes.json` 写入空 `sni` 与 `target: ":443"` 的问题。
+- **空 SNI 与本机域名双重防呆**：`append_node_record` 拒绝为 `reality-steal` / `shadowtls` 写入空 SNI；`validate_node_combo` 同步拦截所有本机多 SAN 证书覆盖的本地 TLS 域名（含 AnyTLS 子域名）；`print_nodes_table` 对缺失 SNI 的外站节点显式标红提醒而不误显为主域名。
+
 ## v2.0.0 (2026-12-16)
 
 重大架构升级：正式引入 **三引擎按需并存架构（Xray-core + Hysteria2 + sing-box）**，在不破坏单 443 `proxy_protocol` 与单套 ECC 证书的前提下完整接入 `sing-box` 核心与现代抗封协议。

@@ -437,6 +437,10 @@ validate_node_combo() { # validate_node_combo <proto> <transport> <security> <fe
         printf '  ✗ 本质不支持：ShadowTLS v3 不能使用已绑定的 CDN 子域名 %s。\n' "$sni" >&2
         return 1
       fi
+      if declare -F list_local_cert_domains >/dev/null 2>&1 && list_local_cert_domains | grep -qx "$sni"; then
+        printf '  ✗ 本质不支持：%s 是本机证书覆盖的本地 TLS 域名，不能作为外部大站 ShadowTLS SNI。\n' "$sni" >&2
+        return 1
+      fi
       if nodes_has_shared_443_sni "$sni"; then
         COMBO_ADAPT_REASON="单 443 分流层上外部大站 ${sni} 已被其他节点占用（同 SNI 无法共用 443）"
         return 2
@@ -528,6 +532,10 @@ validate_node_combo() { # validate_node_combo <proto> <transport> <security> <fe
       printf '  ✗ %s 是已绑定的 CDN 子域名，不能作为外部大站 reality-steal SNI。\n' "$sni" >&2
       return 1
     fi
+    if declare -F list_local_cert_domains >/dev/null 2>&1 && list_local_cert_domains | grep -qx "$sni"; then
+      printf '  ✗ %s 是本机证书覆盖的本地 TLS 域名，不能作为外部大站 reality-steal SNI。\n' "$sni" >&2
+      return 1
+    fi
   fi
 
   # ---- 以下为「协议本身可行，但与当前单 443 架构冲突」→ 返回 2 触发独立端口适配流 ----
@@ -590,6 +598,7 @@ append_node_record() { # <proto> <transport> <security> <feature> [sni] [port=0]
       if (( pub_port > 0 )); then tag="${tag}-p${pub_port}"; fi
       ;;
     shadowtls)
+      [[ -n $sni ]] || die "ShadowTLS 节点缺少有效的外部大站 SNI，拒绝写入空 SNI"
       tag="shadowtls-$(sni_to_slug "$sni")-${id}"
       target="${sni}:443"
       if (( pub_port > 0 )); then tag="${tag}-p${pub_port}"; fi
@@ -607,6 +616,7 @@ append_node_record() { # <proto> <transport> <security> <feature> [sni] [port=0]
           fi
           ;;
         reality-steal)
+          [[ -n $sni ]] || die "外部大站 REALITY 节点缺少有效的 SNI，拒绝写入空 SNI"
           tag="${proto}-${transport}-reality-$(sni_to_slug "$sni")-${id}"
           target="${sni}:443"
           [[ $engine == sing-box ]] && tag="sb-${tag}"
@@ -936,15 +946,19 @@ print_nodes_table() {
         extra="443→:${port_disp}"
       fi
     fi
+    local sni_disp="$sni"
+    if [[ -z $sni_disp ]]; then
+      if [[ $sec == reality-steal || $sec == steal ]]; then sni_disp='(缺失SNI!)'; else sni_disp="$DOMAIN"; fi
+    fi
     printf '  %-4s %-9s %-10s %-6s %-13s %-15s %-25s %s\n' \
-      "$id" "$engine" "$proto" "$tr" "$sec" "$feat" "${sni:-$DOMAIN}" "$extra"
+      "$id" "$engine" "$proto" "$tr" "$sec" "$feat" "$sni_disp" "$extra"
   done < <(jq -r '.nodes[] | select(.enabled != false) | [(.id // ""), (.engine // ""), (.proto // ""), (.transport // ""), (.security // ""), (.feature // "none"), (.sni // ""), ((.port // 0)|tostring), ((.public_port // 0)|tostring), (.path // "")] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
 }
 
 # 架构冲突时的独立 TCP 端口适配交互流（组合本身可行，仅不能复用单 443）
 _prompt_standalone_adaptation() { # _prompt_standalone_adaptation <输出端口变量名> <proto> <transport> <security> <feature>
-  local __out=$1 proto=$2 transport=$3 security=$4 feature=$5
-  printf '\n%s\n' "${C_WARN}[架构适配提示]${C_RESET} 组合（${proto} + ${transport} + ${security} + ${feature}）协议本身可行，仅与当前「单 443 复用架构」不兼容："
+  local __out=$1 __proto=$2 __transport=$3 __security=$4 __feature=$5
+  printf '\n%s\n' "${C_WARN}[架构适配提示]${C_RESET} 组合（${__proto} + ${__transport} + ${__security} + ${__feature}）协议本身可行，仅与当前「单 443 复用架构」不兼容："
   printf '  · 冲突原因：%s\n' "$COMBO_ADAPT_REASON"
   printf '  · 适配方案：为其分配独立公网 TCP 端口（随机端口池：2053 / 2083 / 2087 / 2096，均兼容 Cloudflare HTTPS 端口），\n'
   printf '             由对应核心直接监听并复用同一套本机 ECC 证书，不经过 443 分流，仍自动生成全端分享链接/二维码/Clash/sing-box 与 E2E 自检。\n'
@@ -953,114 +967,114 @@ _prompt_standalone_adaptation() { # _prompt_standalone_adaptation <输出端口�
     log "已取消添加该节点"
     return 1
   fi
-  local auto_port chosen=''
-  auto_port="$(allocate_standalone_port)"
+  local __auto_port __chosen=''
+  __auto_port="$(allocate_standalone_port)"
   while :; do
-    prompt_input chosen "  请输入独立公网 TCP 端口（推荐 2053/2083/2087/2096）[回车 = ${auto_port}]："
-    chosen="${chosen:-$auto_port}"
-    if validate_standalone_port "$chosen"; then
-      printf -v "$__out" '%s' "$chosen"
+    prompt_input __chosen "  请输入独立公网 TCP 端口（推荐 2053/2083/2087/2096）[回车 = ${__auto_port}]："
+    __chosen="${__chosen:-$__auto_port}"
+    if validate_standalone_port "$__chosen"; then
+      printf -v "$__out" '%s' "$__chosen"
       return 0
     fi
   done
 }
 
-# 交互添加外部大站 SNI 的复用子流程（供 reality-steal 与 shadowtls 共用）
+# 交互添加外部大站 SNI 的复用子流程（供 reality-steal 与 shadowtls 共用；局部变量加 __ 前缀防止遮蔽调用方变量名）
 _prompt_external_steal_sni() { # _prompt_external_steal_sni <输出SNI变量名>
-  local __out=$1 pick_sni='' sni=''
+  local __out=$1 __pick_sni='' __res_sni=''
   printf '%s\n' "  请输入要借用的外部大站域名（输入 auto 将在线调用 SNI-TLS-test 自动优选最快大站）："
-  prompt_input pick_sni "  外部大站 SNI [回车 = auto]："
-  pick_sni="${pick_sni:-auto}"
-  if [[ ${pick_sni,,} == auto ]]; then
+  prompt_input __pick_sni "  外部大站 SNI [回车 = auto]："
+  __pick_sni="${__pick_sni:-auto}"
+  if [[ ${__pick_sni,,} == auto ]]; then
     if declare -F run_sni_tls_test >/dev/null 2>&1 && run_sni_tls_test -n 10 && [[ -n ${LAST_SNI_RECOMMENDED:-} ]]; then
-      sni="${LAST_SNI_RECOMMENDED,,}"
-      log "已自动优选外部大站：$sni"
+      __res_sni="${LAST_SNI_RECOMMENDED,,}"
+      log "已自动优选外部大站：$__res_sni"
     else
       warn "自动优选未获取到结果，请手工输入目标域名。"
-      prompt_input sni "  请输入外部大站域名（如 www.nvidia.com）："
-      sni="${sni,,}"
+      prompt_input __res_sni "  请输入外部大站域名（如 www.nvidia.com）："
+      __res_sni="${__res_sni,,}"
     fi
   else
-    sni="${pick_sni,,}"
+    __res_sni="${__pick_sni,,}"
   fi
-  check_domain "$sni" || return 1
-  printf -v "$__out" '%s' "$sni"
+  check_domain "$__res_sni" || return 1
+  printf -v "$__out" '%s' "$__res_sni"
   return 0
 }
 
 # AnyTLS 专属交互流：优先引导填写子域名合并进单套多 SAN ECC 证书共用 443，留空自动回退独立公网 TCP 端口
 _prompt_anytls_node_flow() { # _prompt_anytls_node_flow <输出ID变量名>
-  local __out=$1 sub_sni='' pub_port=0 sni="$DOMAIN" v_rc=0
+  local __out=$1 __sub_sni='' __pub_port=0 __sni="$DOMAIN" __v_rc=0
   printf '\n%s\n' "  [AnyTLS · sing-box] 复用公网 TCP 443 方案说明："
   printf '%s\n' "    · 方案 A（推荐共用 443）：输入一个已解析到本机的专属子域名（如 any.${DOMAIN#*.}），将合并签入同一套多 SAN ECC 证书，经 Nginx SNI 特判零损共用 443；"
   printf '%s\n' "    · 方案 B（免加子域名）  ：直接回车留空，自动回退至独立公网端口（2053/2083/2087/2096）并复用主域名单证书。"
-  prompt_input sub_sni "  请输入 AnyTLS 专属子域名 [直接回车 = 改走独立端口]："
-  sub_sni="${sub_sni,,}"
-  if [[ -n $sub_sni ]]; then
-    check_domain "$sub_sni" || return 1
-    sni="$sub_sni"
-    validate_node_combo anytls tcp tls none "$sni" sing-box || v_rc=$?
-    if (( v_rc == 1 )); then return 1; fi
-    if (( v_rc == 2 )); then
-      _prompt_standalone_adaptation pub_port anytls tcp tls none || return 1
-      [[ $sni == "$CDN_DOMAIN" ]] && sni="$DOMAIN"
+  prompt_input __sub_sni "  请输入 AnyTLS 专属子域名 [直接回车 = 改走独立端口]："
+  __sub_sni="${__sub_sni,,}"
+  if [[ -n $__sub_sni ]]; then
+    check_domain "$__sub_sni" || return 1
+    __sni="$__sub_sni"
+    validate_node_combo anytls tcp tls none "$__sni" sing-box || __v_rc=$?
+    if (( __v_rc == 1 )); then return 1; fi
+    if (( __v_rc == 2 )); then
+      _prompt_standalone_adaptation __pub_port anytls tcp tls none || return 1
+      [[ $__sni == "$CDN_DOMAIN" ]] && __sni="$DOMAIN"
     fi
   else
-    local auto_port chosen=''
-    auto_port="$(allocate_standalone_port)"
+    local __auto_port __chosen=''
+    __auto_port="$(allocate_standalone_port)"
     while :; do
-      prompt_input chosen "  请输入 AnyTLS 独立公网 TCP 端口（推荐 2053/2083/2087/2096）[回车 = ${auto_port}]："
-      chosen="${chosen:-$auto_port}"
-      if validate_standalone_port "$chosen"; then
-        pub_port="$chosen"
+      prompt_input __chosen "  请输入 AnyTLS 独立公网 TCP 端口（推荐 2053/2083/2087/2096）[回车 = ${__auto_port}]："
+      __chosen="${__chosen:-$__auto_port}"
+      if validate_standalone_port "$__chosen"; then
+        __pub_port="$__chosen"
         break
       fi
     done
   fi
-  local nid
-  nid="$(append_node_record anytls tcp tls none "$sni" "$pub_port" "" "" "" "" "$pub_port" sing-box)"
-  printf -v "$__out" '%s' "$nid"
-  if (( pub_port > 0 )); then
-    ok "已添加 AnyTLS (sing-box) 独立端口节点：[$nid] 公网 TCP:${pub_port}（SNI: ${sni}）"
+  local __nid
+  __nid="$(append_node_record anytls tcp tls none "$__sni" "$__pub_port" "" "" "" "" "$__pub_port" sing-box)"
+  printf -v "$__out" '%s' "$__nid"
+  if (( __pub_port > 0 )); then
+    ok "已添加 AnyTLS (sing-box) 独立端口节点：[$__nid] 公网 TCP:${__pub_port}（SNI: ${__sni}）"
   else
-    ok "已添加 AnyTLS (sing-box) 共用 443 节点：[$nid] SNI: ${sni}（部署时自动并入单套多 SAN ECC 证书）"
+    ok "已添加 AnyTLS (sing-box) 共用 443 节点：[$__nid] SNI: ${__sni}（部署时自动并入单套多 SAN ECC 证书）"
   fi
   return 0
 }
 
 # TUIC v5 专属交互流：UDP 443 专留给 Hysteria2，自动检测并分配可用独立 UDP 适配端口
 _prompt_tuic_node_flow() { # _prompt_tuic_node_flow <输出ID变量名>
-  local __out=$1 auto_udp chosen='' nid
-  auto_udp="$(allocate_standalone_udp_port)"
+  local __out=$1 __auto_udp __chosen='' __nid
+  __auto_udp="$(allocate_standalone_udp_port)"
   printf '\n%s\n' "  [TUIC v5 · sing-box] UDP 443 专属保留给 Hysteria2，TUIC v5 自动回退至可用独立 UDP 适配端口（池：2053/2083/2087/2096/8443），共享同一套本机 ECC 证书。"
   while :; do
-    prompt_input chosen "  请输入 TUIC v5 独立公网 UDP 端口 [回车 = ${auto_udp}]："
-    chosen="${chosen:-$auto_udp}"
-    if validate_standalone_udp_port "$chosen"; then
+    prompt_input __chosen "  请输入 TUIC v5 独立公网 UDP 端口 [回车 = ${__auto_udp}]："
+    __chosen="${__chosen:-$__auto_udp}"
+    if validate_standalone_udp_port "$__chosen"; then
       break
     fi
   done
-  nid="$(append_node_record tuic quic tls none "$DOMAIN" "$chosen" "" "" "" "" "$chosen" sing-box)"
-  printf -v "$__out" '%s' "$nid"
-  ok "已添加 TUIC v5 (sing-box) 节点：[$nid] 公网 UDP:${chosen}（SNI: ${DOMAIN}，云商安全组请放行 UDP ${chosen}）"
+  __nid="$(append_node_record tuic quic tls none "$DOMAIN" "$__chosen" "" "" "" "" "$__chosen" sing-box)"
+  printf -v "$__out" '%s' "$__nid"
+  ok "已添加 TUIC v5 (sing-box) 节点：[$__nid] 公网 UDP:${__chosen}（SNI: ${DOMAIN}，云商安全组请放行 UDP ${__chosen}）"
   return 0
 }
 
 # ShadowTLS v3 + SS-2022 专属交互流：复用 443 偷外部大站 SNI（复用 SNI-TLS-test），同 SNI 冲突时自动转独立端口适配流
 _prompt_shadowtls_node_flow() { # _prompt_shadowtls_node_flow <输出ID变量名>
-  local __out=$1 sni='' v_rc=0 pub_port=0 nid
-  _prompt_external_steal_sni sni || return 1
-  validate_node_combo shadowtls tcp steal none "$sni" sing-box || v_rc=$?
-  if (( v_rc == 1 )); then return 1; fi
-  if (( v_rc == 2 )); then
-    _prompt_standalone_adaptation pub_port shadowtls tcp steal none || return 1
+  local __out=$1 __st_sni='' __v_rc=0 __pub_port=0 __nid
+  _prompt_external_steal_sni __st_sni || return 1
+  validate_node_combo shadowtls tcp steal none "$__st_sni" sing-box || __v_rc=$?
+  if (( __v_rc == 1 )); then return 1; fi
+  if (( __v_rc == 2 )); then
+    _prompt_standalone_adaptation __pub_port shadowtls tcp steal none || return 1
   fi
-  nid="$(append_node_record shadowtls tcp steal none "$sni" "$pub_port" "" "" "" "" "$pub_port" sing-box)"
-  printf -v "$__out" '%s' "$nid"
-  if (( pub_port > 0 )); then
-    ok "已添加 ShadowTLS v3 + SS-2022 (sing-box) 独立端口节点：[$nid] 公网 TCP:${pub_port}（借用大站 SNI: ${sni}）"
+  __nid="$(append_node_record shadowtls tcp steal none "$__st_sni" "$__pub_port" "" "" "" "" "$__pub_port" sing-box)"
+  printf -v "$__out" '%s' "$__nid"
+  if (( __pub_port > 0 )); then
+    ok "已添加 ShadowTLS v3 + SS-2022 (sing-box) 独立端口节点：[$__nid] 公网 TCP:${__pub_port}（借用大站 SNI: ${__st_sni}）"
   else
-    ok "已添加 ShadowTLS v3 + SS-2022 (sing-box) 共用 443 节点：[$nid] 经 Nginx SNI 特判复用 443（借用大站 SNI: ${sni}）"
+    ok "已添加 ShadowTLS v3 + SS-2022 (sing-box) 共用 443 节点：[$__nid] 经 Nginx SNI 特判复用 443（借用大站 SNI: ${__st_sni}）"
   fi
   return 0
 }
