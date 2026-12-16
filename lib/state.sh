@@ -243,6 +243,8 @@ snapshot_before_change() { # snapshot_before_change [label]
     "$NGINX_STREAM_CONF" \
     "$HY2_CONF" \
     "$HY2_UNIT" \
+    "$SINGBOX_CONF" \
+    "$SINGBOX_UNIT" \
     "$SETTINGS_FILE" \
     "$USERS_FILE" \
     "$NODES_FILE" \
@@ -288,6 +290,7 @@ rollback_from_snapshot() { # rollback_from_snapshot <snap_dir>
     "$NGINX_INTERNAL_HTTP_CONF" \
     "$NGINX_STREAM_CONF" \
     "$HY2_CONF" \
+    "$SINGBOX_CONF" \
     "$SETTINGS_FILE" \
     "$USERS_FILE" \
     "$NODES_FILE" \
@@ -315,6 +318,9 @@ rollback_from_snapshot() { # rollback_from_snapshot <snap_dir>
   if [[ -f $HY2_CONF ]] && systemctl list-unit-files hysteria-server.service >/dev/null 2>&1; then
     systemctl restart hysteria-server >/dev/null 2>&1 || true
   fi
+  if [[ -f $SINGBOX_CONF ]] && systemctl list-unit-files sing-box.service >/dev/null 2>&1; then
+    systemctl restart sing-box >/dev/null 2>&1 || true
+  fi
   warn "自动回滚完成，已尽量恢复至变更前状态。"
 }
 
@@ -333,10 +339,34 @@ resolve_outbound_domain_strategy() {
   esac
 }
 
-# 同步本机 ufw 防火墙规则（deploy 与 srd 热增删节点共用，含独立适配端口）
+# 列出单套自站多 SAN ECC 证书需要覆盖的全部域名（主域名始终首位，后接 CDN 子域名与 AnyTLS 等本地 TLS 子域名）
+list_local_cert_domains() {
+  local -a doms=()
+  local d seen
+  _add_cert_dom() {
+    local x="${1,,}"
+    [[ -n $x ]] || return 0
+    for seen in "${doms[@]+"${doms[@]}"}"; do
+      [[ $seen == "$x" ]] && return 0
+    done
+    doms+=("$x")
+  }
+  _add_cert_dom "${DOMAIN:-}"
+  _add_cert_dom "${CDN_DOMAIN:-}"
+  if [[ -s ${NODES_FILE:-} ]] && command -v jq >/dev/null 2>&1; then
+    while IFS= read -r d; do
+      _add_cert_dom "$d"
+    done < <(jq -r '.nodes[] | select(.enabled != false and .security == "tls" and (.sni // "") != "") | .sni' "$NODES_FILE" 2>/dev/null || true)
+  fi
+  if ((${#doms[@]} > 0)); then
+    printf '%s\n' "${doms[@]}"
+  fi
+}
+
+# 同步本机 ufw 防火墙规则（deploy 与 srd 热增删节点共用，含独立 TCP/UDP 适配端口）
 ensure_firewall() {
-  local want_hy2=0 sp
-  local -a standalone_ports=()
+  local want_hy2=0 sp up
+  local -a standalone_ports=() standalone_udp_ports=()
   if declare -F nodes_has_hy2 >/dev/null 2>&1 && nodes_has_hy2; then
     want_hy2=1
   elif [[ ${ENABLE_HY2:-0} == 1 ]]; then
@@ -345,13 +375,22 @@ ensure_firewall() {
   if declare -F nodes_list_standalone_ports >/dev/null 2>&1; then
     mapfile -t standalone_ports < <(nodes_list_standalone_ports)
   fi
+  if declare -F nodes_list_standalone_udp_ports >/dev/null 2>&1; then
+    mapfile -t standalone_udp_ports < <(nodes_list_standalone_udp_ports)
+  fi
 
   local tcp_desc="TCP 80/$XRAY_PORT"
   for sp in "${standalone_ports[@]+"${standalone_ports[@]}"}"; do
     [[ -n $sp ]] && tcp_desc+="/${sp}"
   done
+  local udp_ports_str=""
+  (( want_hy2 )) && udp_ports_str="$HY2_PORT"
+  for up in "${standalone_udp_ports[@]+"${standalone_udp_ports[@]}"}"; do
+    [[ -n $up ]] || continue
+    if [[ -n $udp_ports_str ]]; then udp_ports_str+="/${up}"; else udp_ports_str="${up}"; fi
+  done
   local udp_desc=""
-  (( want_hy2 )) && udp_desc=" 与 UDP $HY2_PORT"
+  [[ -n $udp_ports_str ]] && udp_desc=" 与 UDP ${udp_ports_str}"
 
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q 'Status: active'; then
     ufw allow 80/tcp >/dev/null
@@ -362,6 +401,9 @@ ensure_firewall() {
     if (( want_hy2 )); then
       ufw allow "$HY2_PORT/udp" >/dev/null
     fi
+    for up in "${standalone_udp_ports[@]+"${standalone_udp_ports[@]}"}"; do
+      [[ -n $up ]] && ufw allow "${up}/udp" >/dev/null
+    done
     ok "ufw：已放行 ${tcp_desc}${udp_desc}"
   elif [[ -n "$(nft list ruleset 2>/dev/null || true)" || -n "$(iptables -S 2>/dev/null | grep -v '^-P' || true)" ]]; then
     warn "检测到 nftables/iptables 规则；请自行确保放行 ${tcp_desc}${udp_desc}。"

@@ -18,6 +18,20 @@ nodes_count() {
   jq -r '[.nodes[] | select(.enabled != false)] | length' "$NODES_FILE" 2>/dev/null || echo 0
 }
 
+infer_node_engine() { # infer_node_engine <proto> [explicit_engine]
+  local proto="${1:-}" eng="${2:-}"
+  proto="${proto,,}" eng="${eng,,}"
+  if [[ -n $eng ]]; then
+    printf '%s\n' "$eng"
+    return 0
+  fi
+  case $proto in
+    hysteria2) printf 'hy2\n' ;;
+    anytls | tuic | shadowtls) printf 'sing-box\n' ;;
+    *) printf 'xray\n' ;;
+  esac
+}
+
 nodes_has_hy2() {
   [[ -s $NODES_FILE ]] || return 1
   jq -e '.nodes[] | select(.enabled != false and .proto == "hysteria2")' "$NODES_FILE" >/dev/null 2>&1
@@ -25,7 +39,7 @@ nodes_has_hy2() {
 
 nodes_has_tls_transport() {
   [[ -s $NODES_FILE ]] || return 1
-  jq -e '.nodes[] | select(.enabled != false and .security == "tls" and .proto != "hysteria2" and .transport != "tcp")' "$NODES_FILE" >/dev/null 2>&1
+  jq -e '.nodes[] | select(.enabled != false and .security == "tls" and .proto != "hysteria2" and .proto != "tuic" and .proto != "anytls" and .transport != "tcp")' "$NODES_FILE" >/dev/null 2>&1
 }
 
 nodes_has_reality_self() {
@@ -40,22 +54,37 @@ nodes_has_shared_reality_self() {
 
 nodes_has_xray() {
   [[ -s $NODES_FILE ]] || return 1
-  jq -e '.nodes[] | select(.enabled != false and .proto != "hysteria2")' "$NODES_FILE" >/dev/null 2>&1
+  jq -e '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "xray"))' "$NODES_FILE" >/dev/null 2>&1
+}
+
+nodes_has_singbox() {
+  [[ -s $NODES_FILE ]] || return 1
+  jq -e '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "sing-box"))' "$NODES_FILE" >/dev/null 2>&1
+}
+
+nodes_has_singbox_shared_443() {
+  [[ -s $NODES_FILE ]] || return 1
+  jq -e '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "sing-box") and .proto != "tuic" and (.public_port // 0) == 0)' "$NODES_FILE" >/dev/null 2>&1
+}
+
+nodes_has_singbox_reality_self() {
+  [[ -s $NODES_FILE ]] || return 1
+  jq -e '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "sing-box") and .security == "reality-self")' "$NODES_FILE" >/dev/null 2>&1
 }
 
 nodes_has_standalone_tls() {
   [[ -s $NODES_FILE ]] || return 1
-  jq -e '.nodes[] | select(.enabled != false and .security == "tls" and .proto != "hysteria2" and (.public_port // 0) > 0)' "$NODES_FILE" >/dev/null 2>&1
+  jq -e '.nodes[] | select(.enabled != false and .security == "tls" and .proto != "hysteria2" and .proto != "tuic" and (.public_port // 0) > 0)' "$NODES_FILE" >/dev/null 2>&1
 }
 
 nodes_has_standalone_tls_fallback() {
   [[ -s $NODES_FILE ]] || return 1
-  jq -e '.nodes[] | select(.enabled != false and .security == "tls" and .transport == "tcp" and (.proto == "vless" or .proto == "trojan") and (.public_port // 0) > 0 and (((.feature // "none") | test("vlessenc")) | not))' "$NODES_FILE" >/dev/null 2>&1
+  jq -e '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "xray") and .security == "tls" and .transport == "tcp" and (.proto == "vless" or .proto == "trojan") and (.public_port // 0) > 0 and (((.feature // "none") | test("vlessenc")) | not))' "$NODES_FILE" >/dev/null 2>&1
 }
 
 nodes_steal_count() {
   if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
-    jq -r '[.nodes[] | select(.enabled != false and .security == "reality-steal")] | length' "$NODES_FILE" 2>/dev/null || echo 0
+    jq -r '[.nodes[] | select(.enabled != false and (.security == "reality-steal" or .security == "steal"))] | length' "$NODES_FILE" 2>/dev/null || echo 0
     return 0
   fi
   realities_enabled_count
@@ -65,27 +94,68 @@ nodes_has_steal_sni() { # nodes_has_steal_sni <sni>
   local sni="${1:-}"
   sni="${sni,,}"
   [[ -n $sni && -s $NODES_FILE ]] || return 1
-  jq -e --arg s "$sni" '.nodes[] | select(.enabled != false and .security == "reality-steal" and ((.sni // "") | ascii_downcase) == $s)' "$NODES_FILE" >/dev/null 2>&1
+  jq -e --arg s "$sni" '.nodes[] | select(.enabled != false and (.security == "reality-steal" or .security == "steal") and ((.sni // "") | ascii_downcase) == $s)' "$NODES_FILE" >/dev/null 2>&1
 }
 
 nodes_has_shared_steal_sni() { # nodes_has_shared_steal_sni <sni>
   local sni="${1:-}"
   sni="${sni,,}"
   [[ -n $sni && -s $NODES_FILE ]] || return 1
-  jq -e --arg s "$sni" '.nodes[] | select(.enabled != false and .security == "reality-steal" and (.public_port // 0) == 0 and ((.sni // "") | ascii_downcase) == $s)' "$NODES_FILE" >/dev/null 2>&1
+  jq -e --arg s "$sni" '.nodes[] | select(.enabled != false and (.security == "reality-steal" or .security == "steal") and (.public_port // 0) == 0 and ((.sni // "") | ascii_downcase) == $s)' "$NODES_FILE" >/dev/null 2>&1
 }
 
-# 列出单 443 架构下的 Xray 内部回环端口（public_port == 0）
+# 检查单 443 Nginx stream 上指定 SNI 是否已被任意引擎（Xray REALITY / sing-box REALITY / ShadowTLS / AnyTLS）占用
+nodes_has_shared_443_sni() { # nodes_has_shared_443_sni <sni>
+  local sni="${1:-}"
+  sni="${sni,,}"
+  [[ -n $sni && -s $NODES_FILE ]] || return 1
+  jq -e --arg s "$sni" '.nodes[] | select(
+    .enabled != false
+    and (.public_port // 0) == 0
+    and .proto != "hysteria2"
+    and .proto != "tuic"
+    and (.security == "reality-self" or .security == "reality-steal" or .security == "steal" or .proto == "anytls")
+    and ((.sni // "") | ascii_downcase) == $s
+  )' "$NODES_FILE" >/dev/null 2>&1
+}
+
+# 列出单 443 架构下的 Xray 内部回环端口（engine == xray 且 public_port == 0）
 nodes_list_xray_ports() {
   if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
-    jq -r '.nodes[] | select(.enabled != false and .proto != "hysteria2" and (.public_port // 0) == 0 and (.port // 0) > 0) | .port' "$NODES_FILE" 2>/dev/null || true
+    jq -r '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "xray") and (.public_port // 0) == 0 and (.port // 0) > 0) | .port' "$NODES_FILE" 2>/dev/null || true
   fi
 }
 
-# 列出独立公网端口适配节点的公网 TCP 端口（public_port > 0）
+# 列出单 443 架构下的 sing-box 内部回环 TCP 端口（engine == sing-box 且非 UDP 且 public_port == 0）
+nodes_list_singbox_loopback_ports() {
+  if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
+    jq -r '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "sing-box") and .proto != "tuic" and (.public_port // 0) == 0 and (.port // 0) > 0) | .port' "$NODES_FILE" 2>/dev/null || true
+  fi
+}
+
+# 列出全部独立公网 TCP 适配端口（Xray 与 sing-box 独立 TCP 节点共用）
 nodes_list_standalone_ports() {
   if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
-    jq -r '.nodes[] | select(.enabled != false and .proto != "hysteria2" and (.public_port // 0) > 0) | .public_port' "$NODES_FILE" 2>/dev/null || true
+    jq -r '.nodes[] | select(.enabled != false and .proto != "hysteria2" and .proto != "tuic" and (.public_port // 0) > 0) | .public_port' "$NODES_FILE" 2>/dev/null || true
+  fi
+}
+
+nodes_list_xray_standalone_ports() {
+  if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
+    jq -r '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "xray") and (.public_port // 0) > 0) | .public_port' "$NODES_FILE" 2>/dev/null || true
+  fi
+}
+
+nodes_list_singbox_standalone_tcp_ports() {
+  if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
+    jq -r '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "sing-box") and .proto != "tuic" and (.public_port // 0) > 0) | .public_port' "$NODES_FILE" 2>/dev/null || true
+  fi
+}
+
+# 列出非 Hysteria2 的独立 UDP 适配端口（如 TUIC v5；UDP 443 专属 Hysteria2）
+nodes_list_standalone_udp_ports() {
+  if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
+    jq -r '.nodes[] | select(.enabled != false and .proto == "tuic" and (.public_port // 0) > 0) | .public_port' "$NODES_FILE" 2>/dev/null || true
   fi
 }
 
@@ -111,7 +181,7 @@ allocate_node_port() { # allocate_node_port <security>
 
   local p=$XRAY_STEAL_PORT_START
   while :; do
-    if (( p != XRAY_PORT && p != NGINX_PORT && p != XRAY_SELF_PORT && p != 80 && p != NGINX_INTERNAL_HTTP_PORT )) \
+    if (( p != XRAY_PORT && p != NGINX_PORT && p != NGINX_NOPP_PORT && p != NGINX_SB_BRIDGE_PORT && p != XRAY_SELF_PORT && p != 80 && p != NGINX_INTERNAL_HTTP_PORT )) \
       && ! grep -qx "$p" <<<"$used" \
       && [[ -z $(ss -Hltn "sport = :$p" 2>/dev/null || true) ]]; then
       printf '%s\n' "$p"
@@ -122,16 +192,34 @@ allocate_node_port() { # allocate_node_port <security>
   done
 }
 
-# 从独立端口候选池（2053 / 2083 / 2087 / 2096）随机分配一个空闲公网端口；池满时顺延空闲端口
+# 为 sing-box 单 443 共享 TCP 节点分配内部回环端口（10501+）
+allocate_sb_loopback_port() {
+  ensure_nodes_file
+  local used
+  used="$(jq -r '.nodes[] | select(.proto != "hysteria2" and .proto != "tuic") | (.port // empty), (.public_port // empty)' "$NODES_FILE" 2>/dev/null || true)"
+  local p=$SB_PORT_START
+  while :; do
+    if (( p != XRAY_PORT && p != NGINX_PORT && p != NGINX_NOPP_PORT && p != NGINX_SB_BRIDGE_PORT && p != XRAY_SELF_PORT && p != 80 && p != NGINX_INTERNAL_HTTP_PORT )) \
+      && ! grep -qx "$p" <<<"$used" \
+      && [[ -z $(ss -Hltn "sport = :$p" 2>/dev/null || true) ]]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+    p=$((p + 1))
+    (( p < 65000 )) || die "无法分配空闲的 sing-box 回环端口"
+  done
+}
+
+# 从独立 TCP 端口候选池（2053 / 2083 / 2087 / 2096）随机分配一个空闲公网 TCP 端口；池满时顺延
 allocate_standalone_port() {
   ensure_nodes_file
   local used
-  used="$(jq -r '.nodes[] | (.public_port // empty), (.port // empty)' "$NODES_FILE" 2>/dev/null || true)"
+  used="$(jq -r '.nodes[] | select(.proto != "hysteria2" and .proto != "tuic") | (.public_port // empty), (.port // empty)' "$NODES_FILE" 2>/dev/null || true)"
 
   local -a pool=("${STANDALONE_PORT_POOL[@]}") avail=()
   local p
   for p in "${pool[@]}"; do
-    if (( p != XRAY_PORT && p != NGINX_PORT && p != XRAY_SELF_PORT && p != 80 && p != NGINX_INTERNAL_HTTP_PORT )) \
+    if (( p != XRAY_PORT && p != NGINX_PORT && p != NGINX_NOPP_PORT && p != NGINX_SB_BRIDGE_PORT && p != XRAY_SELF_PORT && p != 80 && p != NGINX_INTERNAL_HTTP_PORT )) \
       && ! grep -qx "$p" <<<"$used" \
       && [[ -z $(ss -Hltn "sport = :$p" 2>/dev/null || true) ]]; then
       avail+=("$p")
@@ -145,54 +233,114 @@ allocate_standalone_port() {
 
   p=2097
   while :; do
-    if (( p != XRAY_PORT && p != NGINX_PORT && p != XRAY_SELF_PORT && p != 80 && p != NGINX_INTERNAL_HTTP_PORT )) \
+    if (( p != XRAY_PORT && p != NGINX_PORT && p != NGINX_NOPP_PORT && p != NGINX_SB_BRIDGE_PORT && p != XRAY_SELF_PORT && p != 80 && p != NGINX_INTERNAL_HTTP_PORT )) \
       && ! grep -qx "$p" <<<"$used" \
       && [[ -z $(ss -Hltn "sport = :$p" 2>/dev/null || true) ]]; then
       printf '%s\n' "$p"
       return 0
     fi
     p=$((p + 1))
-    (( p < 65000 )) || die "无法分配空闲的独立公网端口"
+    (( p < 65000 )) || die "无法分配空闲的独立公网 TCP 端口"
   done
 }
 
-validate_standalone_port() { # validate_standalone_port <port>
+# 从独立 UDP 端口候选池（2053 / 2083 / 2087 / 2096 / 8443）自动分配空闲 UDP 端口（UDP 443 专属 Hysteria2）
+allocate_standalone_udp_port() {
+  ensure_nodes_file
+  local used
+  used="$(jq -r '.nodes[] | select(.enabled != false and (.proto == "hysteria2" or .proto == "tuic")) | (.public_port // empty), (.port // empty)' "$NODES_FILE" 2>/dev/null || true)"
+
+  local -a pool=("${STANDALONE_UDP_PORT_POOL[@]}") avail=()
+  local p
+  for p in "${pool[@]}"; do
+    if (( p != HY2_PORT && p != 443 )) \
+      && ! grep -qx "$p" <<<"$used" \
+      && [[ -z $(ss -Hlun "sport = :$p" 2>/dev/null || true) ]]; then
+      avail+=("$p")
+    fi
+  done
+  if ((${#avail[@]} > 0)); then
+    local idx=$(( RANDOM % ${#avail[@]} ))
+    printf '%s\n' "${avail[$idx]}"
+    return 0
+  fi
+
+  p=2097
+  while :; do
+    if (( p != HY2_PORT && p != 443 )) \
+      && ! grep -qx "$p" <<<"$used" \
+      && [[ -z $(ss -Hlun "sport = :$p" 2>/dev/null || true) ]]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+    p=$((p + 1))
+    (( p < 65000 )) || die "无法分配空闲的独立公网 UDP 端口"
+  done
+}
+
+validate_standalone_port() { # validate_standalone_port <tcp_port>
   local p="${1:-}"
   check_port "$p" || return 1
-  if (( p == 80 || p == XRAY_PORT || p == NGINX_PORT || p == NGINX_INTERNAL_HTTP_PORT || p == XRAY_SELF_PORT )); then
-    printf '  ✗ 端口 %s 已被系统保留（80 / %s / %s / %s / %s），请换其他端口（如 2053/2083/2087/2096）。\n' \
-      "$p" "$XRAY_PORT" "$NGINX_PORT" "$NGINX_INTERNAL_HTTP_PORT" "$XRAY_SELF_PORT" >&2
+  if (( p == 80 || p == XRAY_PORT || p == NGINX_PORT || p == NGINX_NOPP_PORT || p == NGINX_SB_BRIDGE_PORT || p == NGINX_INTERNAL_HTTP_PORT || p == XRAY_SELF_PORT )); then
+    printf '  ✗ TCP 端口 %s 已被系统保留（80 / %s / %s / %s / %s / %s / %s），请换其他端口（如 2053/2083/2087/2096）。\n' \
+      "$p" "$XRAY_PORT" "$NGINX_PORT" "$NGINX_NOPP_PORT" "$NGINX_SB_BRIDGE_PORT" "$NGINX_INTERNAL_HTTP_PORT" "$XRAY_SELF_PORT" >&2
     return 1
   fi
   if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
-    if jq -e --argjson p "$p" '.nodes[] | select(.enabled != false and ((.public_port // 0) == $p or (.port // 0) == $p))' "$NODES_FILE" >/dev/null 2>&1; then
-      printf '  ✗ 端口 %s 已被节点列表中的其他节点占用，请换一个端口。\n' "$p" >&2
+    if jq -e --argjson p "$p" '.nodes[] | select(.enabled != false and .proto != "hysteria2" and .proto != "tuic" and ((.public_port // 0) == $p or (.port // 0) == $p))' "$NODES_FILE" >/dev/null 2>&1; then
+      printf '  ✗ TCP 端口 %s 已被节点列表中的其他 TCP 节点占用，请换一个端口。\n' "$p" >&2
       return 1
     fi
   fi
   return 0
 }
 
-# ---- 协议组合兼容性校验器（三态返回） ---------------------------------------
-# 校验 <proto> <transport> <security> <feature> [sni]：
-#   返回 0 : 完美适配单 443 复用架构
+validate_standalone_udp_port() { # validate_standalone_udp_port <udp_port>
+  local p="${1:-}"
+  check_port "$p" || return 1
+  if (( p == HY2_PORT || p == 443 )); then
+    printf '  ✗ UDP %s 专属保留给 Hysteria2，其他 UDP 协议请使用独立适配端口（如 2053/2083/2087/2096/8443）。\n' "$p" >&2
+    return 1
+  fi
+  if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
+    if jq -e --argjson p "$p" '.nodes[] | select(.enabled != false and (.proto == "tuic" or .proto == "hysteria2") and ((.public_port // 0) == $p or (.port // 0) == $p))' "$NODES_FILE" >/dev/null 2>&1; then
+      printf '  ✗ UDP 端口 %s 已被节点列表中的其他 UDP 节点占用，请换一个端口。\n' "$p" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+# ---- 协议组合兼容性校验器（三态返回，支持 Xray + Hysteria2 + sing-box 三引擎）----
+# 校验 <proto> <transport> <security> <feature> [sni] [engine=""]：
+#   返回 0 : 完美适配当前架构（单 443 复用，或 TUIC 独立 UDP）
 #   返回 1 : 协议/核心本质不支持，彻底拒绝（不可强加）
-#   返回 2 : 协议组合本身受 Xray 支持，仅与当前单 443 架构冲突（可通过独立端口适配流强制添加），
+#   返回 2 : 协议组合本身受对应核心支持，仅与当前单 443 架构冲突（可通过独立端口适配流或 AnyTLS 子域名方案添加），
 #            同时将冲突原因写入全局变量 COMBO_ADAPT_REASON。
 COMBO_ADAPT_REASON=''
 
-validate_node_combo() { # validate_node_combo <proto> <transport> <security> <feature> [sni]
+validate_node_combo() { # validate_node_combo <proto> <transport> <security> <feature> [sni] [engine=""]
   COMBO_ADAPT_REASON=''
-  local proto="${1:-}" transport="${2:-}" security="${3:-}" feature="${4:-}" sni="${5:-}"
+  local proto="${1:-}" transport="${2:-}" security="${3:-}" feature="${4:-}" sni="${5:-}" engine="${6:-}"
   proto="${proto,,}" transport="${transport,,}" security="${security,,}" feature="${feature,,}" sni="${sni,,}"
+  engine="$(infer_node_engine "$proto" "$engine")"
 
   case $proto in
-    vless | vmess | trojan | hysteria2) ;;
-    *) printf '  ✗ 本质不支持：未知协议 %s（可选：vless / vmess / trojan / hysteria2）\n' "$proto" >&2; return 1 ;;
+    vless | vmess | trojan | hysteria2 | anytls | tuic | shadowtls) ;;
+    *) printf '  ✗ 本质不支持：未知协议 %s（可选：vless / vmess / trojan / hysteria2 / anytls / tuic / shadowtls）\n' "$proto" >&2; return 1 ;;
   esac
 
-  # 1. Hysteria2 专属规则（本质约束）
+  case $engine in
+    xray | hy2 | sing-box) ;;
+    *) printf '  ✗ 本质不支持：未知引擎 %s（可选：xray / sing-box / hy2）\n' "$engine" >&2; return 1 ;;
+  esac
+
+  # 1. Hysteria2 专属规则（固定 hy2 引擎，UDP 443 专属）
   if [[ $proto == hysteria2 ]]; then
+    if [[ $engine != hy2 ]]; then
+      printf '  ✗ 本质不支持：Hysteria2 固定由 hy2 引擎承载。\n' >&2
+      return 1
+    fi
     if [[ $transport != quic ]]; then
       printf '  ✗ 本质不支持：Hysteria2 仅支持 quic (UDP) 传输，不支持 %s。\n' "$transport" >&2
       return 1
@@ -212,7 +360,97 @@ validate_node_combo() { # validate_node_combo <proto> <transport> <security> <fe
     return 0
   fi
 
-  # 2. Xray 合法枚举值校验（本质约束）
+  # 2. TUIC v5 专属规则（sing-box 引擎，自动使用独立 UDP 端口，不占用 Hysteria2 的 UDP 443）
+  if [[ $proto == tuic ]]; then
+    if [[ $engine != sing-box ]]; then
+      printf '  ✗ 本质不支持：TUIC v5 仅支持 sing-box 引擎。\n' >&2
+      return 1
+    fi
+    if [[ $transport != quic ]]; then
+      printf '  ✗ 本质不支持：TUIC v5 仅支持 quic (UDP) 传输，不支持 %s。\n' "$transport" >&2
+      return 1
+    fi
+    if [[ $security != tls ]]; then
+      printf '  ✗ 本质不支持：TUIC v5 仅支持标准 tls 安全层，不支持 %s。\n' "$security" >&2
+      return 1
+    fi
+    if [[ $feature != none ]]; then
+      printf '  ✗ 本质不支持：TUIC v5 不支持特性 “%s”，请将特性设为 none。\n' "$feature" >&2
+      return 1
+    fi
+    return 0
+  fi
+
+  # 3. AnyTLS 专属规则（sing-box 引擎，TCP + TLS）
+  if [[ $proto == anytls ]]; then
+    if [[ $engine != sing-box ]]; then
+      printf '  ✗ 本质不支持：AnyTLS 仅支持 sing-box 引擎。\n' >&2
+      return 1
+    fi
+    if [[ $transport != tcp ]]; then
+      printf '  ✗ 本质不支持：AnyTLS 仅支持 tcp 传输，不支持 %s。\n' "$transport" >&2
+      return 1
+    fi
+    if [[ $security != tls ]]; then
+      printf '  ✗ 本质不支持：AnyTLS 仅支持标准 tls 安全层，不支持 %s。\n' "$security" >&2
+      return 1
+    fi
+    if [[ $feature != none ]]; then
+      printf '  ✗ 本质不支持：AnyTLS 不支持 Xray 专属特性（%s），请将特性设为 none。\n' "$feature" >&2
+      return 1
+    fi
+    if [[ -z $sni || ( -n ${DOMAIN:-} && $sni == "$DOMAIN" ) || ( -n ${CDN_DOMAIN:-} && $sni == "$CDN_DOMAIN" ) ]]; then
+      COMBO_ADAPT_REASON="主域名/CDN 域名已在单 443 承载伪装站，AnyTLS 无法共用该 SNI（可指定专属子域名合并进单套 ECC 证书走 443，或改用独立公网端口）"
+      return 2
+    fi
+    if nodes_has_shared_443_sni "$sni"; then
+      COMBO_ADAPT_REASON="单 443 分流层上 SNI ${sni} 已被其他节点占用（同 SNI 无法共用 443）"
+      return 2
+    fi
+    return 0
+  fi
+
+  # 4. ShadowTLS v3 + Shadowsocks 2022 专属规则（sing-box 引擎，TCP + 外站真握手劫持）
+  if [[ $proto == shadowtls ]]; then
+    if [[ $engine != sing-box ]]; then
+      printf '  ✗ 本质不支持：ShadowTLS v3 仅支持 sing-box 引擎。\n' >&2
+      return 1
+    fi
+    if [[ $transport != tcp ]]; then
+      printf '  ✗ 本质不支持：ShadowTLS v3 仅支持 tcp 传输，不支持 %s。\n' "$transport" >&2
+      return 1
+    fi
+    if [[ $security != steal && $security != reality-steal ]]; then
+      printf '  ✗ 本质不支持：ShadowTLS v3 仅支持 steal（劫持外部大站握手）安全模式，不支持 %s。\n' "$security" >&2
+      return 1
+    fi
+    if [[ $feature != none ]]; then
+      printf '  ✗ 本质不支持：ShadowTLS v3 不支持特性 “%s”，请将特性设为 none。\n' "$feature" >&2
+      return 1
+    fi
+    if [[ -n $sni ]]; then
+      if [[ -n ${DOMAIN:-} && $sni == "$DOMAIN" ]]; then
+        printf '  ✗ 本质不支持：ShadowTLS v3 必须指向外部大站 SNI，不能填写本机主域名 %s。\n' "$sni" >&2
+        return 1
+      fi
+      if [[ -n ${CDN_DOMAIN:-} && $sni == "$CDN_DOMAIN" ]]; then
+        printf '  ✗ 本质不支持：ShadowTLS v3 不能使用已绑定的 CDN 子域名 %s。\n' "$sni" >&2
+        return 1
+      fi
+      if nodes_has_shared_443_sni "$sni"; then
+        COMBO_ADAPT_REASON="单 443 分流层上外部大站 ${sni} 已被其他节点占用（同 SNI 无法共用 443）"
+        return 2
+      fi
+    fi
+    return 0
+  fi
+
+  # 5. Xray / sing-box VLESS·VMess·Trojan 通用合法枚举值校验（本质约束）
+  if [[ $engine == hy2 ]]; then
+    printf '  ✗ 本质不支持：%s 不能使用 hy2 引擎。\n' "$proto" >&2
+    return 1
+  fi
+
   case $transport in
     tcp | xhttp | ws | grpc) ;;
     *) printf '  ✗ 本质不支持：%s 不支持 %s 传输（可选：tcp / xhttp / ws / grpc）。\n' "$proto" "$transport" >&2; return 1 ;;
@@ -228,7 +466,27 @@ validate_node_combo() { # validate_node_combo <proto> <transport> <security> <fe
     *) printf '  ✗ 本质不支持：未知特性 %s（可选：none / vision / vlessenc / mldsa65 / vision+vlessenc / vision+mldsa65）。\n' "$feature" >&2; return 1 ;;
   esac
 
-  # 3. REALITY 本质约束：仅 VLESS 支持，且不支持 WebSocket
+  # 5.1 sing-box 承载 VLESS 时的引擎边界校验
+  if [[ $engine == sing-box ]]; then
+    if [[ $proto != vless ]]; then
+      printf '  ✗ 本质不支持：本工程仅支持用 sing-box 承载 VLESS REALITY / AnyTLS / TUIC / ShadowTLS；%s 请使用默认 xray 引擎。\n' "${proto^^}" >&2
+      return 1
+    fi
+    if [[ $security != reality-self && $security != reality-steal ]]; then
+      printf '  ✗ 本质不支持：sing-box VLESS 请搭配 reality-self 或 reality-steal（普通 TLS 传输请使用默认 xray 引擎或改选 anytls）。\n' >&2
+      return 1
+    fi
+    if [[ $transport != tcp && $transport != grpc ]]; then
+      printf '  ✗ 本质不支持：sing-box 引擎不支持 %s 传输（XHTTP 为 Xray 专属，请改用 xray 引擎或改为 tcp / grpc）。\n' "$transport" >&2
+      return 1
+    fi
+    if [[ $feature == *vlessenc* || $feature == *mldsa65* ]]; then
+      printf '  ✗ 本质不支持：sing-box 暂不支持 Xray 后量子特性（%s），请使用 xray 引擎或改为 vision / none。\n' "$feature" >&2
+      return 1
+    fi
+  fi
+
+  # 6. REALITY 本质约束：仅 VLESS 支持，且不支持 WebSocket
   if [[ $security == reality-self || $security == reality-steal ]]; then
     if [[ $proto != vless ]]; then
       printf '  ✗ 本质不支持：REALITY 安全层仅支持 VLESS 协议，%s 协议无法使用 REALITY（请改选 tls）。\n' "${proto^^}" >&2
@@ -240,13 +498,13 @@ validate_node_combo() { # validate_node_combo <proto> <transport> <security> <fe
     fi
   fi
 
-  # 4. XHTTP 本质约束：仅支持 VLESS
+  # 7. XHTTP 本质约束：仅支持 VLESS
   if [[ $transport == xhttp && $proto != vless ]]; then
     printf '  ✗ 本质不支持：%s 不支持 XHTTP 传输（XHTTP 仅适用于 VLESS；%s 请改选 tcp / ws / grpc）。\n' "${proto^^}" "${proto^^}" >&2
     return 1
   fi
 
-  # 5. 特性本质约束：vision / vlessenc / mldsa65
+  # 8. 特性本质约束：vision / vlessenc / mldsa65
   if [[ $feature != none && $proto != vless ]]; then
     printf '  ✗ 本质不支持：%s 不支持特性 “%s”（vision / vlessenc / mldsa65 均为 VLESS 专属特性）。\n' "${proto^^}" "$feature" >&2
     return 1
@@ -259,12 +517,8 @@ validate_node_combo() { # validate_node_combo <proto> <transport> <security> <fe
     printf '  ✗ 本质不支持：ML-DSA-65 后量子签名仅适用于 REALITY 安全层，普通 TLS 请改用 vlessenc 或 none。\n' >&2
     return 1
   fi
-  if [[ $feature == *vlessenc* && $transport != tcp && $transport != xhttp && $transport != ws && $transport != grpc ]]; then
-    printf '  ✗ 本质不支持：VLESS Encryption 不支持当前传输方式。\n' >&2
-    return 1
-  fi
 
-  # 6. 本质 SNI 误填校验
+  # 9. 本质 SNI 误填校验
   if [[ $security == reality-steal && -n $sni ]]; then
     if [[ -n ${DOMAIN:-} && $sni == "$DOMAIN" ]]; then
       printf '  ✗ %s 是主域名，请改选 reality-self 而非 reality-steal。\n' "$sni" >&2
@@ -278,21 +532,21 @@ validate_node_combo() { # validate_node_combo <proto> <transport> <security> <fe
 
   # ---- 以下为「协议本身可行，但与当前单 443 架构冲突」→ 返回 2 触发独立端口适配流 ----
 
-  # 7. 裸 TCP + TLS（如 Trojan+TCP+TLS、VLESS+TCP(Vision)+TLS、VMess+TCP+TLS）
+  # 10. 裸 TCP + TLS（如 Trojan+TCP+TLS、VLESS+TCP(Vision)+TLS、VMess+TCP+TLS）
   if [[ $security == tls && $transport == tcp ]]; then
     COMBO_ADAPT_REASON="单 443 端口复用伪装站时，裸 TCP + TLS 无法在 Nginx 8443 上按 HTTP 路径分流"
     return 2
   fi
 
-  # 8. 单 443 Nginx stream 上同一 SNI 已被占用（但可通过独立公网端口新增同 SNI REALITY）
+  # 11. 单 443 Nginx stream 上同一 SNI 已被任意引擎占用（但可通过独立公网端口新增同 SNI 节点）
   if [[ $security == reality-self ]]; then
-    if nodes_has_shared_reality_self; then
+    if nodes_has_shared_reality_self || { [[ -n ${DOMAIN:-} ]] && nodes_has_shared_443_sni "$DOMAIN"; }; then
       COMBO_ADAPT_REASON="单 443 分流层上主域名 ${DOMAIN:-主域名} 已绑定一个自偷 REALITY 节点（同 SNI 无法共用 443）"
       return 2
     fi
   elif [[ $security == reality-steal && -n $sni ]]; then
-    if nodes_has_shared_steal_sni "$sni"; then
-      COMBO_ADAPT_REASON="单 443 分流层上外部大站 ${sni} 已绑定一个 REALITY 节点（同 SNI 无法共用 443）"
+    if nodes_has_shared_steal_sni "$sni" || nodes_has_shared_443_sni "$sni"; then
+      COMBO_ADAPT_REASON="单 443 分流层上外部大站 ${sni} 已被其他节点占用（同 SNI 无法共用 443）"
       return 2
     fi
   fi
@@ -300,11 +554,13 @@ validate_node_combo() { # validate_node_combo <proto> <transport> <security> <fe
   return 0
 }
 
-# 向 nodes.json 追加一条待部署/已部署节点记录（第 11 参数 public_port > 0 表示独立公网端口适配节点）
-append_node_record() { # <proto> <transport> <security> <feature> [sni] [port=0] [path=""] [priv=""] [pub=""] [sid=""] [public_port=0]
+# 向 nodes.json 追加一条待部署/已部署节点记录（支持多引擎 engine 与 ShadowTLS 内层 ss_key）
+append_node_record() { # <proto> <transport> <security> <feature> [sni] [port=0] [path=""] [priv=""] [pub=""] [sid=""] [public_port=0] [engine=""] [ss_key=""]
   local proto="${1:-}" transport="${2:-}" security="${3:-}" feature="${4:-}"
-  local sni="${5:-}" port="${6:-0}" path="${7:-}" priv="${8:-}" pub="${9:-}" sid="${10:-}" pub_port="${11:-0}"
+  local sni="${5:-}" port="${6:-0}" path="${7:-}" priv="${8:-}" pub="${9:-}" sid="${10:-}" pub_port="${11:-0}" engine="${12:-}" ss_key="${13:-}"
   proto="${proto,,}" transport="${transport,,}" security="${security,,}" feature="${feature,,}" sni="${sni,,}"
+  [[ $proto == shadowtls && $security == reality-steal ]] && security='steal'
+  engine="$(infer_node_engine "$proto" "$engine")"
 
   ensure_nodes_file
   local id tag target=''
@@ -313,44 +569,73 @@ append_node_record() { # <proto> <transport> <security> <feature> [sni] [port=0]
     port="$pub_port"
   fi
 
-  case $security in
-    reality-self)
+  case $proto in
+    hysteria2)
       sni="${sni:-$DOMAIN}"
-      tag="${proto}-${transport}-reality-self-${id}"
-      target="127.0.0.1:${NGINX_PORT}"
+      tag="hysteria2-udp-${id}"
+      port="${port:-$HY2_PORT}"
+      pub_port=0
       ;;
-    reality-steal)
-      tag="${proto}-${transport}-reality-$(sni_to_slug "$sni")-${id}"
+    tuic)
+      sni="${sni:-$DOMAIN}"
+      if (( pub_port == 0 )); then
+        pub_port="$(allocate_standalone_udp_port)"
+      fi
+      port="$pub_port"
+      tag="tuic-udp-${id}-p${pub_port}"
+      ;;
+    anytls)
+      sni="${sni:-$DOMAIN}"
+      tag="anytls-${id}"
+      if (( pub_port > 0 )); then tag="${tag}-p${pub_port}"; fi
+      ;;
+    shadowtls)
+      tag="shadowtls-$(sni_to_slug "$sni")-${id}"
       target="${sni}:443"
+      if (( pub_port > 0 )); then tag="${tag}-p${pub_port}"; fi
       ;;
-    tls)
-      if [[ $proto == hysteria2 ]]; then
-        sni="${sni:-$DOMAIN}"
-        tag="hysteria2-udp-${id}"
-        port="${port:-$HY2_PORT}"
-      else
-        if [[ $transport == tcp ]]; then
+    *)
+      case $security in
+        reality-self)
           sni="${sni:-$DOMAIN}"
-        else
-          sni="${sni:-${CDN_DOMAIN:-$DOMAIN}}"
-        fi
-        tag="${proto}-${transport}-tls-${id}"
+          tag="${proto}-${transport}-reality-self-${id}"
+          if [[ $engine == sing-box ]]; then
+            target="127.0.0.1:${NGINX_NOPP_PORT}"
+            tag="sb-${tag}"
+          else
+            target="127.0.0.1:${NGINX_PORT}"
+          fi
+          ;;
+        reality-steal)
+          tag="${proto}-${transport}-reality-$(sni_to_slug "$sni")-${id}"
+          target="${sni}:443"
+          [[ $engine == sing-box ]] && tag="sb-${tag}"
+          ;;
+        tls)
+          if [[ $transport == tcp ]]; then
+            sni="${sni:-$DOMAIN}"
+          else
+            sni="${sni:-${CDN_DOMAIN:-$DOMAIN}}"
+          fi
+          tag="${proto}-${transport}-tls-${id}"
+          ;;
+      esac
+      if (( pub_port > 0 )); then
+        tag="${tag}-p${pub_port}"
       fi
       ;;
   esac
-  if (( pub_port > 0 )); then
-    tag="${tag}-p${pub_port}"
-  fi
 
   local tmp="$NODES_FILE.tmp.$$"
-  jq --arg id "$id" --arg tag "$tag" --arg proto "$proto" --arg transport "$transport" \
+  jq --arg id "$id" --arg tag "$tag" --arg engine "$engine" --arg proto "$proto" --arg transport "$transport" \
      --arg security "$security" --arg feature "$feature" --arg sni "$sni" --arg target "$target" \
      --argjson port "$port" --argjson pub_port "$pub_port" --arg path "$path" \
-     --arg priv "$priv" --arg pub "$pub" --arg sid "$sid" \
+     --arg priv "$priv" --arg pub "$pub" --arg sid "$sid" --arg ss_key "$ss_key" \
      --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
     .nodes += [{
       id: $id,
       tag: $tag,
+      engine: $engine,
       proto: $proto,
       transport: $transport,
       security: $security,
@@ -363,6 +648,7 @@ append_node_record() { # <proto> <transport> <security> <feature> [sni] [port=0]
       private_key: $priv,
       public_key: $pub,
       short_id: $sid,
+      ss_key: $ss_key,
       enabled: true,
       created_at: $created
     }]
@@ -466,12 +752,12 @@ sync_flags_from_nodes() {
   esac
 }
 
-# 安装完 Xray 与主凭据后，为 nodes.json 中所有尚未分配端口/路径/密钥的节点补齐运行参数
+# 安装完核心与主凭据后，为 nodes.json 中所有尚未分配端口/路径/密钥/引擎的节点补齐运行参数
 materialize_nodes_state() {
   migrate_legacy_to_nodes
   ensure_nodes_file
 
-  local id proto transport security feature sni port pub_port path priv pub sid
+  local id engine proto transport security feature sni port pub_port path priv pub sid ss_key
   local -a ids=()
   mapfile -t ids < <(jq -r '.nodes[].id' "$NODES_FILE")
 
@@ -484,34 +770,66 @@ materialize_nodes_state() {
   esac
 
   for id in "${ids[@]}"; do
-    IFS=$'\x1f' read -r proto transport security feature sni port pub_port path priv pub sid < <(
+    IFS=$'\x1f' read -r engine proto transport security feature sni port pub_port path priv pub sid ss_key < <(
       jq -r --arg id "$id" '.nodes[] | select(.id == $id) | [
-        (.proto // ""), (.transport // ""), (.security // ""), (.feature // "none"), (.sni // ""),
+        (.engine // ""), (.proto // ""), (.transport // ""), (.security // ""), (.feature // "none"), (.sni // ""),
         ((.port // 0)|tostring), ((.public_port // 0)|tostring),
-        (.path // ""), (.private_key // ""), (.public_key // ""), (.short_id // "")
+        (.path // ""), (.private_key // ""), (.public_key // ""), (.short_id // ""), (.ss_key // "")
       ] | join("\u001f")' "$NODES_FILE"
     )
+    engine="$(infer_node_engine "$proto" "$engine")"
     local target=""
 
-    # 1. 补齐 SNI、目标与端口
+    # 1. 补齐 SNI、目标、密钥与端口
     if [[ $proto == hysteria2 ]]; then
       sni="$DOMAIN"
       port="$HY2_PORT"
       pub_port=0
-    elif [[ $security == reality-self ]]; then
+    elif [[ $proto == tuic ]]; then
       sni="$DOMAIN"
-      target="$nginx_target"
+      if (( pub_port == 0 )); then
+        pub_port="$(allocate_standalone_udp_port)"
+      fi
+      port="$pub_port"
+    elif [[ $proto == anytls ]]; then
+      sni="${sni:-$DOMAIN}"
       if (( pub_port > 0 )); then
         port="$pub_port"
+      elif (( port == 0 )); then
+        port="$(allocate_sb_loopback_port)"
+      fi
+    elif [[ $proto == shadowtls ]]; then
+      target="${sni}:443"
+      if (( pub_port > 0 )); then
+        port="$pub_port"
+      elif (( port == 0 )); then
+        port="$(allocate_sb_loopback_port)"
+      fi
+      if [[ -z $ss_key ]]; then
+        ss_key="$(openssl rand -base64 16 | tr -d '\r\n')"
+      fi
+    elif [[ $security == reality-self ]]; then
+      sni="$DOMAIN"
+      if [[ $engine == sing-box ]]; then
+        target="127.0.0.1:${NGINX_NOPP_PORT}"
+        if (( pub_port > 0 )); then
+          port="$pub_port"
+        elif (( port == 0 )); then
+          port="$(allocate_sb_loopback_port)"
+        fi
       else
-        port="$XRAY_SELF_PORT"
+        target="$nginx_target"
+        if (( pub_port > 0 )); then
+          port="$pub_port"
+        else
+          port="$XRAY_SELF_PORT"
+        fi
       fi
       # 自偷主力继承 $CRED_FILE 凭据，保证老链接永不失效
       priv="$PRIVATE_KEY"
       pub="$PUBLIC_KEY"
       sid="$SHORT_ID"
-      # 若选了 mldsa65 但证书链 < 3500B，自动平滑降级为 vlessenc 避免静默失败
-      if [[ $feature == *mldsa65* ]]; then
+      if [[ $engine == xray && $feature == *mldsa65* ]]; then
         local der_bytes
         der_bytes="$(cert_chain_der_bytes "$CERT_FULLCHAIN")"
         if (( der_bytes > 0 && der_bytes < 3500 )); then
@@ -524,14 +842,18 @@ materialize_nodes_state() {
       if (( pub_port > 0 )); then
         port="$pub_port"
       elif (( port == 0 )); then
-        port="$(allocate_node_port reality-steal)"
+        if [[ $engine == sing-box ]]; then
+          port="$(allocate_sb_loopback_port)"
+        else
+          port="$(allocate_node_port reality-steal)"
+        fi
       fi
       if [[ ! $priv =~ ^[A-Za-z0-9_-]{43}$ || ! $pub =~ ^[A-Za-z0-9_-]{43}$ || -z $sid ]]; then
         local keyset
         keyset="$(generate_reality_keyset)"
         IFS=$'\t' read -r priv pub sid <<<"$keyset"
       fi
-      if [[ $feature == *mldsa65* ]]; then
+      if [[ $engine == xray && $feature == *mldsa65* ]]; then
         local r_der
         r_der="$(remote_cert_chain_der_bytes "$sni" 443)"
         if (( r_der > 0 && r_der < 3500 )); then
@@ -563,12 +885,12 @@ materialize_nodes_state() {
     fi
 
     local tmp="$NODES_FILE.tmp.$$"
-    jq --arg id "$id" --arg sni "$sni" --arg target "$target" --arg feature "$feature" \
+    jq --arg id "$id" --arg engine "$engine" --arg sni "$sni" --arg target "$target" --arg feature "$feature" \
        --argjson port "$port" --argjson pub_port "$pub_port" --arg path "$path" \
-       --arg priv "$priv" --arg pub "$pub" --arg sid "$sid" '
+       --arg priv "$priv" --arg pub "$pub" --arg sid "$sid" --arg ss_key "$ss_key" '
       .nodes |= map(if .id == $id then
-        .sni = $sni | .target = $target | .feature = $feature | .port = $port | .public_port = $pub_port |
-        .path = $path | .private_key = $priv | .public_key = $pub | .short_id = $sid
+        .engine = $engine | .sni = $sni | .target = $target | .feature = $feature | .port = $port | .public_port = $pub_port |
+        .path = $path | .private_key = $priv | .public_key = $pub | .short_id = $sid | .ss_key = $ss_key
       else . end)
     ' "$NODES_FILE" >"$tmp"
     chmod 600 "$tmp"
@@ -576,7 +898,6 @@ materialize_nodes_state() {
   done
 
   sync_flags_from_nodes
-  # 若有任意节点启用了 vlessenc / mldsa65，确保后量子密钥已生成
   if jq -e '.nodes[] | select(.enabled != false and ((.feature // "none") | test("vlessenc|mldsa65")))' "$NODES_FILE" >/dev/null 2>&1; then
     ensure_pq_keys_for_nodes
   fi
@@ -592,12 +913,15 @@ print_nodes_table() {
     printf '  （暂无节点，请先添加至少 1 个节点）\n'
     return 0
   fi
-  printf '  %-5s %-10s %-8s %-14s %-16s %-26s %s\n' 'ID' '协议' '传输' '安全层' '特性' 'SNI/Host' '端口/路径'
-  local id proto tr sec feat sni port pub_port path port_disp extra
-  while IFS=$'\x1f' read -r id proto tr sec feat sni port pub_port path; do
+  printf '  %-4s %-9s %-10s %-6s %-13s %-15s %-25s %s\n' 'ID' '引擎' '协议' '传输' '安全层' '特性' 'SNI/Host' '端口/路径'
+  local id engine proto tr sec feat sni port pub_port path port_disp extra
+  while IFS=$'\x1f' read -r id engine proto tr sec feat sni port pub_port path; do
     [[ -n $id ]] || continue
+    engine="$(infer_node_engine "$proto" "$engine")"
     if [[ $proto == hysteria2 ]]; then
       extra="UDP:${HY2_PORT}"
+    elif [[ $proto == tuic ]]; then
+      extra="独立UDP:${pub_port:-auto}"
     elif (( pub_port > 0 )); then
       if [[ -n $path ]]; then
         extra="独立TCP:${pub_port} (${path})"
@@ -607,23 +931,23 @@ print_nodes_table() {
     else
       if [[ -n $port && $port != 0 ]]; then port_disp="$port"; else port_disp="auto"; fi
       if [[ -n $path ]]; then
-        extra=":${port_disp} (${path})"
+        extra="443→:${port_disp} (${path})"
       else
-        extra=":${port_disp}"
+        extra="443→:${port_disp}"
       fi
     fi
-    printf '  %-5s %-10s %-8s %-14s %-16s %-26s %s\n' \
-      "$id" "$proto" "$tr" "$sec" "$feat" "${sni:-$DOMAIN}" "$extra"
-  done < <(jq -r '.nodes[] | select(.enabled != false) | [(.id // ""), (.proto // ""), (.transport // ""), (.security // ""), (.feature // "none"), (.sni // ""), ((.port // 0)|tostring), ((.public_port // 0)|tostring), (.path // "")] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
+    printf '  %-4s %-9s %-10s %-6s %-13s %-15s %-25s %s\n' \
+      "$id" "$engine" "$proto" "$tr" "$sec" "$feat" "${sni:-$DOMAIN}" "$extra"
+  done < <(jq -r '.nodes[] | select(.enabled != false) | [(.id // ""), (.engine // ""), (.proto // ""), (.transport // ""), (.security // ""), (.feature // "none"), (.sni // ""), ((.port // 0)|tostring), ((.public_port // 0)|tostring), (.path // "")] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
 }
 
-# 架构冲突时的独立端口适配交互流（组合本身可行，仅不能复用单 443）
+# 架构冲突时的独立 TCP 端口适配交互流（组合本身可行，仅不能复用单 443）
 _prompt_standalone_adaptation() { # _prompt_standalone_adaptation <输出端口变量名> <proto> <transport> <security> <feature>
   local __out=$1 proto=$2 transport=$3 security=$4 feature=$5
-  printf '\n%s\n' "${C_WARN}[架构适配提示]${C_RESET} 组合（${proto} + ${transport} + ${security} + ${feature}）协议本身受 Xray 支持，仅与当前「单 443 复用架构」不兼容："
+  printf '\n%s\n' "${C_WARN}[架构适配提示]${C_RESET} 组合（${proto} + ${transport} + ${security} + ${feature}）协议本身可行，仅与当前「单 443 复用架构」不兼容："
   printf '  · 冲突原因：%s\n' "$COMBO_ADAPT_REASON"
   printf '  · 适配方案：为其分配独立公网 TCP 端口（随机端口池：2053 / 2083 / 2087 / 2096，均兼容 Cloudflare HTTPS 端口），\n'
-  printf '             由 Xray 直接监听并复用本机 ECC 证书，不经过 443 分流，仍自动生成全端分享链接/二维码/Clash/sing-box 与 E2E 自检。\n'
+  printf '             由对应核心直接监听并复用同一套本机 ECC 证书，不经过 443 分流，仍自动生成全端分享链接/二维码/Clash/sing-box 与 E2E 自检。\n'
   printf '  · 提醒    ：独立端口会额外开放一个公网 TCP 端口，请在云商防火墙/安全组同步放行。\n'
   if ! ask_yn "  是否强制添加为独立公网端口节点？[y/N] " n; then
     log "已取消添加该节点"
@@ -641,29 +965,135 @@ _prompt_standalone_adaptation() { # _prompt_standalone_adaptation <输出端口�
   done
 }
 
-# ---- 交互式自由搭配单节点添加流（协议 → 传输 → 安全 → 特性 → 自动校验） ----
+# 交互添加外部大站 SNI 的复用子流程（供 reality-steal 与 shadowtls 共用）
+_prompt_external_steal_sni() { # _prompt_external_steal_sni <输出SNI变量名>
+  local __out=$1 pick_sni='' sni=''
+  printf '%s\n' "  请输入要借用的外部大站域名（输入 auto 将在线调用 SNI-TLS-test 自动优选最快大站）："
+  prompt_input pick_sni "  外部大站 SNI [回车 = auto]："
+  pick_sni="${pick_sni:-auto}"
+  if [[ ${pick_sni,,} == auto ]]; then
+    if declare -F run_sni_tls_test >/dev/null 2>&1 && run_sni_tls_test -n 10 && [[ -n ${LAST_SNI_RECOMMENDED:-} ]]; then
+      sni="${LAST_SNI_RECOMMENDED,,}"
+      log "已自动优选外部大站：$sni"
+    else
+      warn "自动优选未获取到结果，请手工输入目标域名。"
+      prompt_input sni "  请输入外部大站域名（如 www.nvidia.com）："
+      sni="${sni,,}"
+    fi
+  else
+    sni="${pick_sni,,}"
+  fi
+  check_domain "$sni" || return 1
+  printf -v "$__out" '%s' "$sni"
+  return 0
+}
+
+# AnyTLS 专属交互流：优先引导填写子域名合并进单套多 SAN ECC 证书共用 443，留空自动回退独立公网 TCP 端口
+_prompt_anytls_node_flow() { # _prompt_anytls_node_flow <输出ID变量名>
+  local __out=$1 sub_sni='' pub_port=0 sni="$DOMAIN" v_rc=0
+  printf '\n%s\n' "  [AnyTLS · sing-box] 复用公网 TCP 443 方案说明："
+  printf '%s\n' "    · 方案 A（推荐共用 443）：输入一个已解析到本机的专属子域名（如 any.${DOMAIN#*.}），将合并签入同一套多 SAN ECC 证书，经 Nginx SNI 特判零损共用 443；"
+  printf '%s\n' "    · 方案 B（免加子域名）  ：直接回车留空，自动回退至独立公网端口（2053/2083/2087/2096）并复用主域名单证书。"
+  prompt_input sub_sni "  请输入 AnyTLS 专属子域名 [直接回车 = 改走独立端口]："
+  sub_sni="${sub_sni,,}"
+  if [[ -n $sub_sni ]]; then
+    check_domain "$sub_sni" || return 1
+    sni="$sub_sni"
+    validate_node_combo anytls tcp tls none "$sni" sing-box || v_rc=$?
+    if (( v_rc == 1 )); then return 1; fi
+    if (( v_rc == 2 )); then
+      _prompt_standalone_adaptation pub_port anytls tcp tls none || return 1
+      [[ $sni == "$CDN_DOMAIN" ]] && sni="$DOMAIN"
+    fi
+  else
+    local auto_port chosen=''
+    auto_port="$(allocate_standalone_port)"
+    while :; do
+      prompt_input chosen "  请输入 AnyTLS 独立公网 TCP 端口（推荐 2053/2083/2087/2096）[回车 = ${auto_port}]："
+      chosen="${chosen:-$auto_port}"
+      if validate_standalone_port "$chosen"; then
+        pub_port="$chosen"
+        break
+      fi
+    done
+  fi
+  local nid
+  nid="$(append_node_record anytls tcp tls none "$sni" "$pub_port" "" "" "" "" "$pub_port" sing-box)"
+  printf -v "$__out" '%s' "$nid"
+  if (( pub_port > 0 )); then
+    ok "已添加 AnyTLS (sing-box) 独立端口节点：[$nid] 公网 TCP:${pub_port}（SNI: ${sni}）"
+  else
+    ok "已添加 AnyTLS (sing-box) 共用 443 节点：[$nid] SNI: ${sni}（部署时自动并入单套多 SAN ECC 证书）"
+  fi
+  return 0
+}
+
+# TUIC v5 专属交互流：UDP 443 专留给 Hysteria2，自动检测并分配可用独立 UDP 适配端口
+_prompt_tuic_node_flow() { # _prompt_tuic_node_flow <输出ID变量名>
+  local __out=$1 auto_udp chosen='' nid
+  auto_udp="$(allocate_standalone_udp_port)"
+  printf '\n%s\n' "  [TUIC v5 · sing-box] UDP 443 专属保留给 Hysteria2，TUIC v5 自动回退至可用独立 UDP 适配端口（池：2053/2083/2087/2096/8443），共享同一套本机 ECC 证书。"
+  while :; do
+    prompt_input chosen "  请输入 TUIC v5 独立公网 UDP 端口 [回车 = ${auto_udp}]："
+    chosen="${chosen:-$auto_udp}"
+    if validate_standalone_udp_port "$chosen"; then
+      break
+    fi
+  done
+  nid="$(append_node_record tuic quic tls none "$DOMAIN" "$chosen" "" "" "" "" "$chosen" sing-box)"
+  printf -v "$__out" '%s' "$nid"
+  ok "已添加 TUIC v5 (sing-box) 节点：[$nid] 公网 UDP:${chosen}（SNI: ${DOMAIN}，云商安全组请放行 UDP ${chosen}）"
+  return 0
+}
+
+# ShadowTLS v3 + SS-2022 专属交互流：复用 443 偷外部大站 SNI（复用 SNI-TLS-test），同 SNI 冲突时自动转独立端口适配流
+_prompt_shadowtls_node_flow() { # _prompt_shadowtls_node_flow <输出ID变量名>
+  local __out=$1 sni='' v_rc=0 pub_port=0 nid
+  _prompt_external_steal_sni sni || return 1
+  validate_node_combo shadowtls tcp steal none "$sni" sing-box || v_rc=$?
+  if (( v_rc == 1 )); then return 1; fi
+  if (( v_rc == 2 )); then
+    _prompt_standalone_adaptation pub_port shadowtls tcp steal none || return 1
+  fi
+  nid="$(append_node_record shadowtls tcp steal none "$sni" "$pub_port" "" "" "" "" "$pub_port" sing-box)"
+  printf -v "$__out" '%s' "$nid"
+  if (( pub_port > 0 )); then
+    ok "已添加 ShadowTLS v3 + SS-2022 (sing-box) 独立端口节点：[$nid] 公网 TCP:${pub_port}（借用大站 SNI: ${sni}）"
+  else
+    ok "已添加 ShadowTLS v3 + SS-2022 (sing-box) 共用 443 节点：[$nid] 经 Nginx SNI 特判复用 443（借用大站 SNI: ${sni}）"
+  fi
+  return 0
+}
+
+# ---- 交互式自由搭配单节点添加流（协议 → 传输 → 安全 → 特性 → 自动校验与多引擎分配）----
 prompt_custom_combo_node() {
-  printf '\n%s\n' "${C_BOLD}-- 自由搭配新建节点 --${C_RESET}"
+  printf '\n%s\n' "${C_BOLD}-- 自由搭配新建节点（多引擎：Xray / Hysteria2 / sing-box）--${C_RESET}"
 
   # 1. 协议
-  printf '%s\n' "  [1/4] 选择协议： 1) vless（推荐）  2) vmess  3) trojan  4) hysteria2 (UDP QUIC)"
-  local p_pick='' proto=''
+  printf '%s\n' "  [1/4] 选择协议："
+  printf '%s\n' "        1) vless (Xray 主力，默认)   2) vmess (Xray)       3) trojan (Xray)      4) hysteria2 (UDP 443)"
+  printf '%s\n' "        5) anytls (sing-box 抗指纹)  6) tuic (sing-box UDP) 7) shadowtls (sing-box v3+SS2022)"
+  local p_pick='' proto='' new_id=''
   prompt_input p_pick "  请选择协议 [回车 = 1]："
   case "${p_pick:-1}" in
     1 | vless) proto=vless ;;
     2 | vmess) proto=vmess ;;
     3 | trojan) proto=trojan ;;
     4 | hysteria2 | hy2) proto=hysteria2 ;;
+    5 | anytls) _prompt_anytls_node_flow new_id; return $? ;;
+    6 | tuic | tuic5) _prompt_tuic_node_flow new_id; return $? ;;
+    7 | shadowtls | shadow-tls) _prompt_shadowtls_node_flow new_id; return $? ;;
     *) warn "无效选项 “$p_pick”"; return 1 ;;
   esac
 
-  local transport='' security='' feature='' sni=''
+  local transport='' security='' feature='' sni='' engine=''
+  engine="$(infer_node_engine "$proto")"
   if [[ $proto == hysteria2 ]]; then
     transport=quic
     security=tls
     feature=none
     sni="$DOMAIN"
-    log "Hysteria2 已自动匹配：quic (UDP ${HY2_PORT}) + tls"
+    log "Hysteria2 已自动匹配：hy2 引擎 · quic (UDP ${HY2_PORT}) + tls"
   else
     # 2. 传输方式
     printf '%s\n' "  [2/4] 选择传输方式： 1) tcp (raw)  2) xhttp  3) ws (WebSocket)  4) grpc"
@@ -711,34 +1141,18 @@ prompt_custom_combo_node() {
 
   # 先做基础组合兼容性校验（0=单443适配，1=本质不支持拒绝，2=可走独立公网端口适配流）
   local v_rc=0 pub_port=0
-  validate_node_combo "$proto" "$transport" "$security" "$feature" "$sni" || v_rc=$?
+  validate_node_combo "$proto" "$transport" "$security" "$feature" "$sni" "$engine" || v_rc=$?
   if (( v_rc == 1 )); then
     return 1
   elif (( v_rc == 2 )); then
     _prompt_standalone_adaptation pub_port "$proto" "$transport" "$security" "$feature" || return 1
   fi
 
-  # 若是 reality-steal，现在选择外部大站 SNI（支持 auto 在线调用 SNI-TLS-test 或手填）
+  # 若是 reality-steal，选择外部大站 SNI（支持 auto 在线调用 SNI-TLS-test 或手填）
   if [[ $security == reality-steal ]]; then
-    local pick_sni=''
-    printf '%s\n' "  请输入要偷取的外部大站域名（输入 auto 将在线调用 SNI-TLS-test 自动优选最快大站）："
-    prompt_input pick_sni "  外部大站 SNI [回车 = auto]："
-    pick_sni="${pick_sni:-auto}"
-    if [[ ${pick_sni,,} == auto ]]; then
-      if declare -F run_sni_tls_test >/dev/null 2>&1 && run_sni_tls_test -n 10 && [[ -n ${LAST_SNI_RECOMMENDED:-} ]]; then
-        sni="${LAST_SNI_RECOMMENDED,,}"
-        log "已自动优选外部大站：$sni"
-      else
-        warn "自动优选未获取到结果，请手工输入目标域名。"
-        prompt_input sni "  请输入外部大站域名（如 www.nvidia.com）："
-        sni="${sni,,}"
-      fi
-    else
-      sni="${pick_sni,,}"
-    fi
-    check_domain "$sni" || return 1
+    _prompt_external_steal_sni sni || return 1
     local v_rc2=0
-    validate_node_combo "$proto" "$transport" "$security" "$feature" "$sni" || v_rc2=$?
+    validate_node_combo "$proto" "$transport" "$security" "$feature" "$sni" "$engine" || v_rc2=$?
     if (( v_rc2 == 1 )); then
       return 1
     elif (( v_rc2 == 2 )) && (( pub_port == 0 )); then
@@ -746,72 +1160,63 @@ prompt_custom_combo_node() {
     fi
   fi
 
-  local new_id
-  new_id="$(append_node_record "$proto" "$transport" "$security" "$feature" "$sni" "$pub_port" "" "" "" "" "$pub_port")"
+  new_id="$(append_node_record "$proto" "$transport" "$security" "$feature" "$sni" "$pub_port" "" "" "" "" "$pub_port" "$engine")"
   if (( pub_port > 0 )); then
-    ok "已以独立端口模式添加节点：[$new_id] ${proto} + ${transport} + ${security} + ${feature}（公网 TCP:${pub_port}，SNI: ${sni:-$DOMAIN}）"
+    ok "已以独立端口模式添加节点：[$new_id] (${engine}) ${proto} + ${transport} + ${security} + ${feature}（公网 TCP:${pub_port}，SNI: ${sni:-$DOMAIN}）"
   else
-    ok "已添加到待部署节点列表：[$new_id] ${proto} + ${transport} + ${security} + ${feature}（SNI: ${sni:-$DOMAIN}）"
+    ok "已添加到待部署节点列表：[$new_id] (${engine}) ${proto} + ${transport} + ${security} + ${feature}（SNI: ${sni:-$DOMAIN}）"
   fi
   return 0
 }
 
-# 快捷模板添加单节点
+# 快捷模板添加单节点（覆盖 Xray / Hysteria2 / sing-box 全 12 种常用方案）
 prompt_quick_template_node() {
   printf '\n%s\n' "${C_BOLD}-- 从快捷模板添加节点 --${C_RESET}"
-  printf '%s\n' "  1) 自偷主力       : VLESS + TCP(Vision) + REALITY-self"
-  printf '%s\n' "  2) 外部大站       : VLESS + TCP(Vision) + REALITY-steal（可自动优选）"
-  printf '%s\n' "  3) 晚高峰提速     : Hysteria2 (UDP ${HY2_PORT} QUIC + TLS)"
-  printf '%s\n' "  4) Xray新传输/CDN : VLESS + XHTTP + TLS"
-  printf '%s\n' "  5) 经典CDN备选    : VLESS + WS + TLS"
-  printf '%s\n' "  6) 经典VMess/CDN  : VMess + WS + TLS"
-  printf '%s\n' "  7) Trojan/CDN     : Trojan + WS + TLS"
-  printf '%s\n' "  8) Trojan gRPC    : Trojan + gRPC + TLS"
-  printf '%s\n' "  9) 后量子极客     : VLESS + XHTTP + TLS + ML-KEM-768 (vlessenc)"
+  printf '%s\n' "  1) 自偷主力       : VLESS + TCP(Vision) + REALITY-self          [xray · 443]"
+  printf '%s\n' "  2) 外部大站       : VLESS + TCP(Vision) + REALITY-steal（优选）  [xray · 443]"
+  printf '%s\n' "  3) 晚高峰提速     : Hysteria2 (UDP ${HY2_PORT} QUIC + TLS)               [hy2  · UDP:${HY2_PORT}]"
+  printf '%s\n' "  4) Xray新传输/CDN : VLESS + XHTTP + TLS                          [xray · 443]"
+  printf '%s\n' "  5) 经典CDN备选    : VLESS + WS + TLS                             [xray · 443]"
+  printf '%s\n' "  6) 经典VMess/CDN  : VMess + WS + TLS                             [xray · 443]"
+  printf '%s\n' "  7) Trojan/CDN     : Trojan + WS + TLS                            [xray · 443]"
+  printf '%s\n' "  8) Trojan gRPC    : Trojan + gRPC + TLS                          [xray · 443]"
+  printf '%s\n' "  9) 后量子极客     : VLESS + XHTTP + TLS + ML-KEM-768 (vlessenc)  [xray · 443]"
+  printf '%s\n' " 10) AnyTLS 抗指纹  : AnyTLS + TCP + TLS（子域名共用443或独立端口） [sing-box]"
+  printf '%s\n' " 11) TUIC v5 提速   : TUIC v5 (QUIC+BBR，自动分配独立 UDP 端口)    [sing-box]"
+  printf '%s\n' " 12) ShadowTLS v3   : ShadowTLS v3 + SS-2022（复用443偷外部大站）  [sing-box · 443]"
 
   local t='' sni='' new_id=''
-  prompt_input t "  请选择快捷模板 [1-9，回车返回]："
+  prompt_input t "  请选择快捷模板 [1-12，回车返回]："
   [[ -n $t ]] || return 0
   case $t in
     1) local rc1=0 pp1=0
-       validate_node_combo vless tcp reality-self vision "$DOMAIN" || rc1=$?
+       validate_node_combo vless tcp reality-self vision "$DOMAIN" xray || rc1=$?
        if (( rc1 == 1 )); then return 1; fi
        if (( rc1 == 2 )); then _prompt_standalone_adaptation pp1 vless tcp reality-self vision || return 1; fi
-       new_id="$(append_node_record vless tcp reality-self vision "$DOMAIN" "$pp1" "" "" "" "" "$pp1")" ;;
-    2) local pick_sni='' rc2=0 pp2=0
-       prompt_input pick_sni "  请输入外部大站域名（回车 = auto 在线优选）："
-       pick_sni="${pick_sni:-auto}"
-       if [[ ${pick_sni,,} == auto ]]; then
-         if declare -F run_sni_tls_test >/dev/null 2>&1 && run_sni_tls_test -n 10 && [[ -n ${LAST_SNI_RECOMMENDED:-} ]]; then
-           sni="${LAST_SNI_RECOMMENDED,,}"
-           log "已自动优选外部大站：$sni"
-         else
-           warn "自动优选未获取到结果，请手工输入目标域名。"
-           prompt_input sni "  请输入外部大站域名（如 www.nvidia.com）："
-           sni="${sni,,}"
-         fi
-       else
-         sni="${pick_sni,,}"
-       fi
-       check_domain "$sni" || return 1
-       validate_node_combo vless tcp reality-steal vision "$sni" || rc2=$?
+       new_id="$(append_node_record vless tcp reality-self vision "$DOMAIN" "$pp1" "" "" "" "" "$pp1" xray)" ;;
+    2) local rc2=0 pp2=0
+       _prompt_external_steal_sni sni || return 1
+       validate_node_combo vless tcp reality-steal vision "$sni" xray || rc2=$?
        if (( rc2 == 1 )); then return 1; fi
        if (( rc2 == 2 )); then _prompt_standalone_adaptation pp2 vless tcp reality-steal vision || return 1; fi
-       new_id="$(append_node_record vless tcp reality-steal vision "$sni" "$pp2" "" "" "" "" "$pp2")" ;;
-    3) validate_node_combo hysteria2 quic tls none "$DOMAIN" || return 1
-       new_id="$(append_node_record hysteria2 quic tls none "$DOMAIN" "$HY2_PORT")" ;;
-    4) validate_node_combo vless xhttp tls none || return 1
-       new_id="$(append_node_record vless xhttp tls none "${CDN_DOMAIN:-$DOMAIN}")" ;;
-    5) validate_node_combo vless ws tls none || return 1
-       new_id="$(append_node_record vless ws tls none "${CDN_DOMAIN:-$DOMAIN}")" ;;
-    6) validate_node_combo vmess ws tls none || return 1
-       new_id="$(append_node_record vmess ws tls none "${CDN_DOMAIN:-$DOMAIN}")" ;;
-    7) validate_node_combo trojan ws tls none || return 1
-       new_id="$(append_node_record trojan ws tls none "${CDN_DOMAIN:-$DOMAIN}")" ;;
-    8) validate_node_combo trojan grpc tls none || return 1
-       new_id="$(append_node_record trojan grpc tls none "${CDN_DOMAIN:-$DOMAIN}")" ;;
-    9) validate_node_combo vless xhttp tls vlessenc || return 1
-       new_id="$(append_node_record vless xhttp tls vlessenc "${CDN_DOMAIN:-$DOMAIN}")" ;;
+       new_id="$(append_node_record vless tcp reality-steal vision "$sni" "$pp2" "" "" "" "" "$pp2" xray)" ;;
+    3) validate_node_combo hysteria2 quic tls none "$DOMAIN" hy2 || return 1
+       new_id="$(append_node_record hysteria2 quic tls none "$DOMAIN" "$HY2_PORT" "" "" "" "" 0 hy2)" ;;
+    4) validate_node_combo vless xhttp tls none "" xray || return 1
+       new_id="$(append_node_record vless xhttp tls none "${CDN_DOMAIN:-$DOMAIN}" 0 "" "" "" "" 0 xray)" ;;
+    5) validate_node_combo vless ws tls none "" xray || return 1
+       new_id="$(append_node_record vless ws tls none "${CDN_DOMAIN:-$DOMAIN}" 0 "" "" "" "" 0 xray)" ;;
+    6) validate_node_combo vmess ws tls none "" xray || return 1
+       new_id="$(append_node_record vmess ws tls none "${CDN_DOMAIN:-$DOMAIN}" 0 "" "" "" "" 0 xray)" ;;
+    7) validate_node_combo trojan ws tls none "" xray || return 1
+       new_id="$(append_node_record trojan ws tls none "${CDN_DOMAIN:-$DOMAIN}" 0 "" "" "" "" 0 xray)" ;;
+    8) validate_node_combo trojan grpc tls none "" xray || return 1
+       new_id="$(append_node_record trojan grpc tls none "${CDN_DOMAIN:-$DOMAIN}" 0 "" "" "" "" 0 xray)" ;;
+    9) validate_node_combo vless xhttp tls vlessenc "" xray || return 1
+       new_id="$(append_node_record vless xhttp tls vlessenc "${CDN_DOMAIN:-$DOMAIN}" 0 "" "" "" "" 0 xray)" ;;
+    10) _prompt_anytls_node_flow new_id; return $? ;;
+    11) _prompt_tuic_node_flow new_id; return $? ;;
+    12) _prompt_shadowtls_node_flow new_id; return $? ;;
     *) warn "无效模板编号：$t"; return 1 ;;
   esac
   ok "已从模板添加节点 [$new_id]"

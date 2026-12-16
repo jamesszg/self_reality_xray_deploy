@@ -95,16 +95,24 @@ x25519_field() {
 }
 
 generate_reality_keyset() {
-  local out priv pub sid
-  out="$("$XRAY_BIN" x25519 2>&1)"
-  priv="$(x25519_field "$out" privatekey)"
-  pub="$(x25519_field "$out" publickey)"
-  if [[ ! $pub =~ ^[A-Za-z0-9_-]{43}$ && $priv =~ ^[A-Za-z0-9_-]{43}$ ]]; then
-    pub="$(x25519_field "$("$XRAY_BIN" x25519 -i "$priv" 2>&1)" publickey)"
+  local out priv='' pub='' sid
+  if [[ -x $XRAY_BIN ]]; then
+    out="$("$XRAY_BIN" x25519 2>&1)"
+    priv="$(x25519_field "$out" privatekey)"
+    pub="$(x25519_field "$out" publickey)"
+    if [[ ! $pub =~ ^[A-Za-z0-9_-]{43}$ && $priv =~ ^[A-Za-z0-9_-]{43}$ ]]; then
+      pub="$(x25519_field "$("$XRAY_BIN" x25519 -i "$priv" 2>&1)" publickey)"
+    fi
+  elif [[ -x ${SINGBOX_BIN:-} ]]; then
+    out="$("$SINGBOX_BIN" generate reality-keypair 2>&1)"
+    priv="$(x25519_field "$out" privatekey)"
+    pub="$(x25519_field "$out" publickey)"
+  else
+    die "未找到 xray 或 sing-box 可执行文件，无法生成 REALITY 密钥对"
   fi
   sid="$(openssl rand -hex 4)"
   [[ $priv =~ ^[A-Za-z0-9_-]{43}$ && $pub =~ ^[A-Za-z0-9_-]{43}$ && $sid =~ ^([0-9a-fA-F]{2}){1,8}$ ]] \
-    || die "无法通过 $XRAY_BIN x25519 生成有效密钥对"
+    || die "无法生成有效的 X25519 REALITY 密钥对"
   printf '%s\t%s\t%s\n' "$priv" "$pub" "$sid"
 }
 
@@ -179,18 +187,32 @@ ensure_credentials() {
     fresh=1
   fi
   if [[ ! ${UUID:-} =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]; then
-    UUID="$("$XRAY_BIN" uuid)"
+    if [[ -x $XRAY_BIN ]]; then
+      UUID="$("$XRAY_BIN" uuid)"
+    elif [[ -x ${SINGBOX_BIN:-} ]]; then
+      UUID="$("$SINGBOX_BIN" generate uuid)"
+    else
+      UUID="$(cat /proc/sys/kernel/random/uuid)"
+    fi
     changed=1
   fi
   if [[ ! ${PRIVATE_KEY:-} =~ ^[A-Za-z0-9_-]{43}$ ]]; then
-    out="$("$XRAY_BIN" x25519 2>&1)"
+    if [[ -x $XRAY_BIN ]]; then
+      out="$("$XRAY_BIN" x25519 2>&1)"
+    elif [[ -x ${SINGBOX_BIN:-} ]]; then
+      out="$("$SINGBOX_BIN" generate reality-keypair 2>&1)"
+    else
+      die "无法生成 X25519 密钥对（未安装 xray 或 sing-box）"
+    fi
     PRIVATE_KEY="$(x25519_field "$out" privatekey)"
     PUBLIC_KEY="$(x25519_field "$out" publickey)"
     changed=1
   fi
   if [[ ! ${PUBLIC_KEY:-} =~ ^[A-Za-z0-9_-]{43}$ ]]; then
-    PUBLIC_KEY="$(x25519_field "$("$XRAY_BIN" x25519 -i "$PRIVATE_KEY" 2>&1)" publickey)"
-    changed=1
+    if [[ -x $XRAY_BIN ]]; then
+      PUBLIC_KEY="$(x25519_field "$("$XRAY_BIN" x25519 -i "$PRIVATE_KEY" 2>&1)" publickey)"
+      changed=1
+    fi
   fi
   if [[ ! ${SHORT_ID:-} =~ ^([0-9a-fA-F]{2}){1,8}$ ]]; then
     SHORT_ID="$(openssl rand -hex 4)"
@@ -199,6 +221,7 @@ ensure_credentials() {
   [[ -n $PRIVATE_KEY && -n $PUBLIC_KEY && -n $UUID && -n $SHORT_ID ]] || die "无法生成 VLESS / REALITY 凭据"
 
   if (( changed )); then
+    install -d -m 750 "$(dirname "$CRED_FILE")"
     local tmp="$CRED_FILE.tmp.$$"
     (umask 077; cat >"$tmp" <<EOF
 # VLESS / REALITY 凭据 —— 由 self_reality_xray_deploy 生成并在每次运行时复用。请保密。
@@ -269,7 +292,11 @@ build_xray_server_config() { # build_xray_server_config <输出文件>
     ) as $rules |
     (
       ($nodes_obj.nodes // [])
-      | map(select(.enabled != false and .proto != "hysteria2" and (((.public_port // 0) > 0) or ((.port // 0) > 0))))
+      | map(select(
+          .enabled != false
+          and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "xray")
+          and (((.public_port // 0) > 0) or ((.port // 0) > 0))
+        ))
       | map(
           . as $n |
           ($n.feature // "none") as $feat |
@@ -377,10 +404,10 @@ build_xray_server_config() { # build_xray_server_config <输出文件>
   ' >"$dest"
 }
 
-# 列出 nodes.json 中所有应监听的 Xray 内部回环端口（public_port == 0）
+# 列出 nodes.json 中所有应监听的 Xray 内部回环端口（engine == xray 且 public_port == 0）
 list_expected_xray_ports() {
   if [[ -s ${NODES_FILE:-} ]] && command -v jq >/dev/null 2>&1; then
-    jq -r '.nodes[] | select(.enabled != false and .proto != "hysteria2" and (.public_port // 0) == 0 and (.port // 0) > 0) | .port' "$NODES_FILE" 2>/dev/null || true
+    jq -r '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "xray") and (.public_port // 0) == 0 and (.port // 0) > 0) | .port' "$NODES_FILE" 2>/dev/null || true
     return 0
   fi
   local -a ports=()
@@ -407,6 +434,10 @@ apply_proxy_stack() {
   inbound_cnt="$(jq -r '.inbounds | length' "$xray_tmp")"
 
   if (( inbound_cnt > 0 )); then
+    if [[ ! -x $XRAY_BIN ]]; then
+      XRAY_ARCH="${HOST_ARCH:-$(detect_xray_arch)}"
+      install_xray
+    fi
     if ! run_logged "$LOG_DIR/xray-config-test.log" "$XRAY_BIN" run -test -c "$xray_tmp"; then
       rollback_from_snapshot "$LAST_SNAPSHOT_DIR" || true
       die "Xray 拒绝了生成的服务端配置，已自动回滚（详见 $LOG_DIR/xray-config-test.log）"
@@ -504,8 +535,8 @@ apply_proxy_stack() {
       die "Xray 回环端口 127.0.0.1:$p 未监听，已自动回滚。"
     fi
   done
-  if declare -F nodes_list_standalone_ports >/dev/null 2>&1; then
-    for p in $(nodes_list_standalone_ports); do
+  if declare -F nodes_list_xray_standalone_ports >/dev/null 2>&1; then
+    for p in $(nodes_list_xray_standalone_ports); do
       if ! wait_for_listener "$p" 25; then
         rollback_from_snapshot "$LAST_SNAPSHOT_DIR"
         die "Xray 独立公网端口 TCP:$p 未监听，已自动回滚。"

@@ -66,13 +66,14 @@ self_reality_xray_deploy.run (v${BUNDLE_VERSION}) —— 自建 REALITY + Xray +
                                                            热开关协议模块或后量子实验选项
   bash self_reality_xray_deploy.run site [status|set ...]  热切换伪装站模式（proxy/tool/custom/minimal）
   bash self_reality_xray_deploy.run sub <on|off|rotate|url> 管理高熵路径静态聚合订阅
-  bash self_reality_xray_deploy.run update [all|xray|hy2|geo] [--check]
+  bash self_reality_xray_deploy.run update [all|xray|hy2|singbox|geo] [--check]
                                                            安全热升级核心与 geo 规则库（含失败自动回滚）
   bash self_reality_xray_deploy.run backup [文件] [--encrypt]
                                                            全量归档备份多节点/多用户/密钥（支持口令加密）
   bash self_reality_xray_deploy.run restore <文件> [--force] [--apply]
                                                            无缝换机恢复全量状态（加 --apply 一键拉起服务）
-  bash self_reality_xray_deploy.run log [xray|nginx|hy2] [-f] 查看最近请求/运行日志（保留 3 天）
+  bash self_reality_xray_deploy.run log [xray|nginx|hy2|singbox] [-f]
+                                                           查看最近请求/运行日志（保留 3 天）
   bash self_reality_xray_deploy.run sni-test [参数...]     在线运行 SNI-TLS-test 测速优选
   bash self_reality_xray_deploy.run optimize [参数...]     在线运行 vps_optimize 初始化与 BBR
   bash self_reality_xray_deploy.run verify [--no-e2e]      健康与抗探测检查

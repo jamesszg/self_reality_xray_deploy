@@ -55,11 +55,94 @@ install_cert_reload_hook() {
   render "$HERE/templates/cert-reload.sh" "$WORK_DIR/cert-reload.sh" \
     "CERT_DIR=$CERT_DIR" "CERT_DIR_DOMAIN=$CERT_DIR_DOMAIN" \
     "CERT_FULLCHAIN=$CERT_FULLCHAIN" "CERT_PRIVKEY=$CERT_PRIVKEY" "CERT_GROUP=$CERT_GROUP" \
-    "XRAY_CONF_DIR=$XRAY_CONF_DIR"
+    "XRAY_CONF_DIR=$XRAY_CONF_DIR" "SINGBOX_CONF=$SINGBOX_CONF"
   if ! same_content "$WORK_DIR/cert-reload.sh" "$CERT_RELOAD_HOOK"; then
     atomic_install 755 root:root "$WORK_DIR/cert-reload.sh" "$CERT_RELOAD_HOOK"
   fi
   ensure_cert_group_and_perms
+}
+
+ensure_acme() {
+  local acme="$ACME_HOME/acme.sh"
+  if [[ -x $acme ]]; then
+    ok "acme.sh 已安装（$ACME_HOME）"
+    return
+  fi
+  log "安装 acme.sh"
+  install -d "$WORK_DIR/acme-src"
+  local url
+  for url in https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh \
+    https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@master/acme.sh; do
+    if curl -fsSL --connect-timeout 15 --max-time 120 -o "$WORK_DIR/acme-src/acme.sh" "$url"; then break; fi
+    rm -f "$WORK_DIR/acme-src/acme.sh"
+  done
+  [[ $(wc -c <"$WORK_DIR/acme-src/acme.sh" 2>/dev/null || echo 0) -gt 100000 ]] || die "无法下载 acme.sh"
+  head -n 1 "$WORK_DIR/acme-src/acme.sh" | grep -qE '^#!.*sh$' || die "下载的 acme.sh 不像 shell 脚本"
+  run_logged "$LOG_DIR/acme-install.log" sh -c 'cd "$1" && exec sh ./acme.sh --install --home "$2" --no-profile' \
+    _ "$WORK_DIR/acme-src" "$ACME_HOME" || die "acme.sh 安装失败"
+  ok "acme.sh 已安装（$ACME_HOME），并添加了续期定时任务"
+  run_logged "$LOG_DIR/acme-install.log" "$acme" --home "$ACME_HOME" --set-default-ca --server "$ACME_CA" \
+    || die "无法把 $ACME_CA 设为 acme.sh 的默认 CA"
+}
+
+# 检查已安装的单套 ECC 证书是否覆盖全部本地 TLS 域名（主域名 + CDN 子域名 + AnyTLS 等专属子域名）
+cert_covers_all_domains() {
+  cert_files_valid || return 1
+  local san d
+  san="$(openssl x509 -noout -ext subjectAltName -in "$CERT_FULLCHAIN" 2>/dev/null)" || return 1
+  while IFS= read -r d; do
+    [[ -n $d ]] || continue
+    grep -qiE "(^|[ ,])DNS:${d//./\\.}([,[:space:]]|\$)" <<<"$san" || return 1
+  done < <(list_local_cert_domains)
+  return 0
+}
+
+issue_cert() {
+  local acme="$ACME_HOME/acme.sh"
+  local stored="$ACME_HOME/${DOMAIN}_ecc/fullchain.cer"
+  local need_install=0
+  ensure_acme
+  install_cert_reload_hook
+  install -d -m 750 -o root -g "$CERT_GROUP" "$CERT_DIR" "$CERT_DIR_DOMAIN"
+
+  local -a dom_list=() domain_args=()
+  mapfile -t dom_list < <(list_local_cert_domains)
+  local d dom_summary=''
+  for d in "${dom_list[@]}"; do
+    [[ -n $d ]] || continue
+    domain_args+=(-d "$d")
+    if [[ -n $dom_summary ]]; then dom_summary+=" + ${d}"; else dom_summary="$d"; fi
+  done
+
+  if cert_covers_all_domains; then
+    ok "单套 ECC 证书已覆盖 ${dom_summary}（有效期至 $(cert_expiry)），跳过签发"
+  elif (( ${#dom_list[@]} == 1 )) && [[ -s $stored ]] && openssl x509 -checkend "$((CERT_RENEW_WINDOW_DAYS * 86400))" -noout -in "$stored" >/dev/null 2>&1; then
+    log "安装 acme.sh 已为 $DOMAIN 签发的证书"
+    need_install=1
+  else
+    log "正在向 $ACME_CA 申请 ${dom_summary} 的单套多 SAN ECC 证书（${CERT_KEYLENGTH}，HTTP-01 验证）"
+    local issue_rc=0
+    run_logged "$LOG_DIR/acme-issue.log" "$acme" --home "$ACME_HOME" --issue --server "$ACME_CA" \
+      "${domain_args[@]}" --keylength "$CERT_KEYLENGTH" --webroot "$WEBROOT" --force || issue_rc=$?
+    if (( issue_rc != 0 )) || [[ ! -s $stored ]] || ! openssl x509 -checkend 0 -noout -in "$stored" >/dev/null 2>&1; then
+      die "证书签发失败（退出码 ${issue_rc}）。常见原因：${dom_summary} 中有域名未解析到本机、TCP 80 无法从公网访问、或触发了 CA 频率限制。详见 $LOG_DIR/acme-issue.log"
+    fi
+    need_install=1
+  fi
+
+  if (( need_install )) || [[ $(acme_domain_conf Le_RealKeyPath) != "$CERT_PRIVKEY" \
+    || $(acme_domain_conf Le_RealFullChainPath) != "$CERT_FULLCHAIN" \
+    || $(acme_reload_cmd) != "$CERT_RELOAD_CMD" ]]; then
+    [[ -f $ACME_HOME/${DOMAIN}_ecc/${DOMAIN}.conf ]] || die "acme.sh 中没有 $DOMAIN 的证书"
+    run_logged "$LOG_DIR/acme-install.log" "$acme" --home "$ACME_HOME" --install-cert -d "$DOMAIN" --ecc \
+      --key-file "$CERT_PRIVKEY" --fullchain-file "$CERT_FULLCHAIN" --reloadcmd "$CERT_RELOAD_CMD" \
+      || die "acme.sh 无法把证书安装到 $CERT_DIR_DOMAIN"
+    ensure_cert_group_and_perms
+    cert_covers_all_domains || die "$CERT_DIR_DOMAIN 中的文件不是有效的证书或 SAN 未完整覆盖 ${dom_summary}"
+    ok "单套 ECC 证书已安装（$CERT_FULLCHAIN，覆盖 ${dom_summary}）；续期钩子已登记为 $CERT_RELOAD_CMD"
+  else
+    ensure_cert_group_and_perms
+  fi
 }
 
 download_hy2() { # download_hy2 <tag，可为空表示 latest>

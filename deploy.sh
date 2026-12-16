@@ -25,6 +25,8 @@ source "$HERE/lib/nginx.sh"
 source "$HERE/lib/xray.sh"
 # shellcheck source=lib/hy2.sh
 source "$HERE/lib/hy2.sh"
+# shellcheck source=lib/singbox.sh
+source "$HERE/lib/singbox.sh"
 
 parse_global_flags "$@"
 ((${#GLOBAL_ARGS[@]} == 0)) || die "未知参数：${GLOBAL_ARGS[*]}（deploy.sh 只接受 --yes / --ask）"
@@ -37,6 +39,7 @@ PUBLIC_IP=''
 PUBLIC_IP6=''
 XRAY_RESTART=0
 HY2_RESTART=0
+SINGBOX_RESTART=0
 
 preflight() {
   section "部署前检查"
@@ -58,14 +61,24 @@ preflight() {
       [[ $proc == nginx ]] || die "内部回环 TCP 端口 $NGINX_INTERNAL_HTTP_PORT 已被 “$proc” 占用。"
     done
   fi
-  for p in $(list_expected_xray_ports); do
+  if nodes_has_singbox_shared_443; then
+    for proc in $(listener_procs "$NGINX_SB_BRIDGE_PORT"); do
+      [[ $proc == nginx ]] || die "Nginx sing-box 内部桥接端口 $NGINX_SB_BRIDGE_PORT 已被 “$proc” 占用。"
+    done
+  fi
+  if nodes_has_singbox_reality_self; then
+    for proc in $(listener_procs "$NGINX_NOPP_PORT"); do
+      [[ $proc == nginx ]] || die "Nginx 无 PP 伪装回落端口 $NGINX_NOPP_PORT 已被 “$proc” 占用。"
+    done
+  fi
+  for p in $(list_expected_xray_ports) $(nodes_list_xray_standalone_ports); do
     for proc in $(listener_procs "$p"); do
-      [[ $proc == xray ]] || die "回环 TCP 端口 $p 已被 “$proc” 占用。请先停止该服务后重试。"
+      [[ $proc == xray ]] || die "TCP 端口 $p 已被 “$proc” 占用。请先停止该服务或更换节点端口后重试。"
     done
   done
-  for p in $(nodes_list_standalone_ports); do
+  for p in $(nodes_list_singbox_loopback_ports) $(nodes_list_singbox_standalone_tcp_ports); do
     for proc in $(listener_procs "$p"); do
-      [[ $proc == xray ]] || die "独立公网 TCP 端口 $p 已被 “$proc” 占用。请先停止该服务或更换节点端口后重试。"
+      [[ $proc == sing-box ]] || die "sing-box TCP 端口 $p 已被 “$proc” 占用。请先停止该服务或更换节点端口后重试。"
     done
   done
 
@@ -73,7 +86,7 @@ preflight() {
   PUBLIC_IP6="$(public_ipv6)"
 
   local dom resolved4 resolved6
-  for dom in "$DOMAIN" ${CDN_DOMAIN:+"$CDN_DOMAIN"}; do
+  while IFS= read -r dom; do
     [[ -n $dom ]] || continue
     resolved4="$(public_dns_records "$dom" A)"
     resolved6="$(public_dns_records "$dom" AAAA)"
@@ -93,7 +106,7 @@ preflight() {
         log "公网 DNS $dom → IPv6 ${resolved6% }（本机公网 IPv6：$PUBLIC_IP6）"
       fi
     fi
-  done
+  done < <(list_local_cert_domains)
 }
 
 configure_journald_limit() {
@@ -114,89 +127,13 @@ EOF
   ok "已配置 journald 日志限额（上限 50M，保留 3 天）"
 }
 
-ensure_acme() {
-  local acme="$ACME_HOME/acme.sh"
-  if [[ -x $acme ]]; then
-    ok "acme.sh 已安装（$ACME_HOME）"
-    return
-  fi
-  log "安装 acme.sh"
-  install -d "$WORK_DIR/acme-src"
-  local url
-  for url in https://raw.githubusercontent.com/acmesh-official/acme.sh/master/acme.sh \
-    https://cdn.jsdelivr.net/gh/acmesh-official/acme.sh@master/acme.sh; do
-    if curl -fsSL --connect-timeout 15 --max-time 120 -o "$WORK_DIR/acme-src/acme.sh" "$url"; then break; fi
-    rm -f "$WORK_DIR/acme-src/acme.sh"
-  done
-  [[ $(wc -c <"$WORK_DIR/acme-src/acme.sh" 2>/dev/null || echo 0) -gt 100000 ]] || die "无法下载 acme.sh"
-  head -n 1 "$WORK_DIR/acme-src/acme.sh" | grep -qE '^#!.*sh$' || die "下载的 acme.sh 不像 shell 脚本"
-  run_logged "$LOG_DIR/acme-install.log" sh -c 'cd "$1" && exec sh ./acme.sh --install --home "$2" --no-profile' \
-    _ "$WORK_DIR/acme-src" "$ACME_HOME" || die "acme.sh 安装失败"
-  ok "acme.sh 已安装（$ACME_HOME），并添加了续期定时任务"
-  run_logged "$LOG_DIR/acme-install.log" "$acme" --home "$ACME_HOME" --set-default-ca --server "$ACME_CA" \
-    || die "无法把 $ACME_CA 设为 acme.sh 的默认 CA"
-}
-
-# 检查已安装证书是否覆盖所有目标域名（主域名 + 可选 CDN 子域名）
-cert_covers_all_domains() {
-  cert_files_valid || return 1
-  if [[ -n ${CDN_DOMAIN:-} ]]; then
-    local san
-    san="$(openssl x509 -noout -ext subjectAltName -in "$CERT_FULLCHAIN" 2>/dev/null)" || return 1
-    grep -qiE "(^|[ ,])DNS:${CDN_DOMAIN//./\\.}([,[:space:]]|\$)" <<<"$san" || return 1
-  fi
-  return 0
-}
-
-issue_cert() {
-  local acme="$ACME_HOME/acme.sh"
-  local stored="$ACME_HOME/${DOMAIN}_ecc/fullchain.cer"
-  local need_install=0
-  ensure_acme
-  install_cert_reload_hook
-  install -d -m 750 -o root -g "$CERT_GROUP" "$CERT_DIR" "$CERT_DIR_DOMAIN"
-
-  local -a domain_args=(-d "$DOMAIN")
-  [[ -n ${CDN_DOMAIN:-} ]] && domain_args+=(-d "$CDN_DOMAIN")
-
-  if cert_covers_all_domains; then
-    ok "证书已覆盖 ${DOMAIN}${CDN_DOMAIN:+ 与 $CDN_DOMAIN}（有效期至 $(cert_expiry)），跳过签发"
-  elif [[ -z ${CDN_DOMAIN:-} && -s $stored ]] && openssl x509 -checkend "$((CERT_RENEW_WINDOW_DAYS * 86400))" -noout -in "$stored" >/dev/null 2>&1; then
-    log "安装 acme.sh 已为 $DOMAIN 签发的证书"
-    need_install=1
-  else
-    log "正在向 $ACME_CA 申请 ${DOMAIN}${CDN_DOMAIN:+ + $CDN_DOMAIN} 的 ECC 证书（${CERT_KEYLENGTH}，HTTP-01 验证）"
-    local issue_rc=0
-    run_logged "$LOG_DIR/acme-issue.log" "$acme" --home "$ACME_HOME" --issue --server "$ACME_CA" \
-      "${domain_args[@]}" --keylength "$CERT_KEYLENGTH" --webroot "$WEBROOT" --force || issue_rc=$?
-    if (( issue_rc != 0 )) || [[ ! -s $stored ]] || ! openssl x509 -checkend 0 -noout -in "$stored" >/dev/null 2>&1; then
-      die "证书签发失败（退出码 ${issue_rc}）。常见原因：域名（含可选 CDN 子域名）未解析到本机、TCP 80 无法从公网访问、或触发了 CA 频率限制。详见 $LOG_DIR/acme-issue.log"
-    fi
-    need_install=1
-  fi
-
-  if (( need_install )) || [[ $(acme_domain_conf Le_RealKeyPath) != "$CERT_PRIVKEY" \
-    || $(acme_domain_conf Le_RealFullChainPath) != "$CERT_FULLCHAIN" \
-    || $(acme_reload_cmd) != "$CERT_RELOAD_CMD" ]]; then
-    [[ -f $ACME_HOME/${DOMAIN}_ecc/${DOMAIN}.conf ]] || die "acme.sh 中没有 $DOMAIN 的证书"
-    run_logged "$LOG_DIR/acme-install.log" "$acme" --home "$ACME_HOME" --install-cert -d "$DOMAIN" --ecc \
-      --key-file "$CERT_PRIVKEY" --fullchain-file "$CERT_FULLCHAIN" --reloadcmd "$CERT_RELOAD_CMD" \
-      || die "acme.sh 无法把证书安装到 $CERT_DIR_DOMAIN"
-    ensure_cert_group_and_perms
-    cert_covers_all_domains || die "$CERT_DIR_DOMAIN 中的文件不是有效的证书"
-    ok "ECC 证书已安装（$CERT_FULLCHAIN）；续期钩子已登记为 $CERT_RELOAD_CMD"
-  else
-    ensure_cert_group_and_perms
-  fi
-}
-
 ensure_renewal() {
   local acme="$ACME_HOME/acme.sh"
   systemctl enable --now cron >/dev/null 2>&1 || die "无法启动 cron；acme.sh 需要它来续期证书"
   if ! crontab -l 2>/dev/null | grep -qE 'acme\.sh.*--cron'; then
     { crontab -l 2>/dev/null || true; echo "17 3 * * * \"$acme\" --cron --home \"$ACME_HOME\" >/dev/null"; } | crontab -
   fi
-  log "续期：acme.sh 定时任务已就绪（续期后自动修复证书权限并重载 nginx / hysteria-server / xray）"
+  log "续期：acme.sh 定时任务已就绪（续期后自动修复证书权限并重载 nginx / hysteria-server / xray / sing-box）"
 }
 
 materialize_pending_steal_realities() {
@@ -245,16 +182,22 @@ main() {
   configure_nginx_http
   issue_cert
   ensure_renewal
-  install_xray
-  ensure_credentials
   migrate_legacy_to_nodes
+  if nodes_has_xray || ! nodes_has_singbox; then
+    install_xray
+  fi
+  if nodes_has_singbox; then
+    install_singbox
+  fi
+  ensure_credentials
   materialize_pending_steal_realities
   apply_proxy_stack
   save_settings
   apply_hy2_service
+  apply_singbox_service
   install_cli_links
   ensure_firewall
-  ok "部署完成 —— 开始全协议、多 REALITY 与抗探测验证"
+  ok "部署完成 —— 开始多引擎、全协议、多 REALITY 与抗探测验证"
 }
 
 main

@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.0.0 (2026-12-16)
+
+重大架构升级：正式引入 **三引擎按需并存架构（Xray-core + Hysteria2 + sing-box）**，在不破坏单 443 `proxy_protocol` 与单套 ECC 证书的前提下完整接入 `sing-box` 核心与现代抗封协议。
+
+### 核心新增
+- **三引擎声明式编排（`lib/singbox.sh`、`templates/sing-box.service`）**：
+  - `nodes.json` 扩展 `engine`（`xray` / `hy2` / `sing-box`，老配置缺省自动推断、100% 向后兼容）与 `ss_key`，双核默认 `xray`，Hysteria2 默认 `hy2`，按需自动下载（官方 GitHub Releases SHA-256 校验）并仅在存在对应节点时拉起 `sing-box.service`；
+  - 服务端严格遵循 `sing-box 1.12–1.14+` 原生 Schema（`action: sniff / reject` 零废弃字段），内置 `sing-box check` 校验与失败自动回滚。
+- **首批接入 3 大 `sing-box` 专属协议 + 可选 `sing-box REALITY`**：
+  - **`AnyTLS`**：TCP TLS 抗长度/TLS-in-TLS 指纹填充；交互流优先引导填写专属子域名自动并入单套多 SAN ECC 证书并经 Nginx SNI 特判共用 443，留空则自动回退独立公网 TCP 端口（`2053/2083/2087/2096`）；
+  - **`TUIC v5`**：QUIC + BBR 低延迟 UDP 协议；`UDP 443` 专属保留给 Hysteria2，额外 UDP 协议自动检测并分配可用独立 UDP 适配端口（`2053/2083/2087/2096/8443`），防火墙自动放行；
+  - **`ShadowTLS v3 + Shadowsocks 2022 (2022-blake3-aes-128-gcm)`**：复用 `SNI-TLS-test_forked` 外站优选流，经 Nginx SNI 特判零损共用 443（同 SNI 冲突时可转独立端口），内层 SS-2022 仅绑定 `127.0.0.1` 通过内存 `detour` 转发。
+- **Nginx `stream` 内部 PP 剥离桥（`lib/nginx.sh`）**：
+  - 针对 `sing-box 1.6+` 移除 `proxy_protocol` 的约束，按需启用本机 `127.0.0.1:10499` PP 剥离桥接层：Xray 与伪装站 `8443` 零改动且继续保留真实源 IP，`sing-box` 共用 443 节点收到纯净原始 TCP 流；启用 `sing-box` 自偷 REALITY 时自动在 `127.0.0.1:8444` 暴露无 PP 伪装回落端点。
+- **单套多 SAN ECC 证书与全链路运维闭环**：
+  - `list_local_cert_domains()` 统一汇总主域名、CDN 子域名及 AnyTLS 子域名，仍仅维护一套 `/etc/nginx/ssl/<主域名>/{fullchain,privkey}.pem`，四服务共享 `ssl-cert` 组并由 `cert-reload.sh` 统一续期重载；热增 AnyTLS 子域名时自动扩展 SAN；
+  - 全面打通 `anytls://` / `tuic://` / SIP002 `shadow-tls` 分享链接、Clash Verge/Mihomo YAML、sing-box JSON、多用户同步、`srd update singbox`、`srd log singbox`、`srd uninstall` 与 `verify.sh` 真实 `sing-box` E2E 代理实测。
+
 ## v1.2.0 (2026-12-16)
 
 静态开发者工具伪装站（`tool` 模式，同时作为 `proxy` 模式 502 降级兜底页）新增纯浏览器离线二维码生成器。

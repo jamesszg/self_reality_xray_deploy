@@ -32,7 +32,7 @@ main() {
 
   if (( INTERACTIVE )); then
     printf '%s\n' "即将卸载以下内容（删除前会先备份到 $BACKUP_DIR/）："
-    printf '%s\n' "  · Xray 与 Hysteria2：服务、二进制、专用用户、配置目录"
+    printf '%s\n' "  · Xray / Hysteria2 / sing-box：服务、二进制、专用用户、配置目录"
     printf '%s\n' "  · nginx 配置：HTTP/HTTPS/内部8080 与 stream SNI 分流"
     printf '%s\n' "  · 全局运维命令：$CLI_BIN / $CLI_ALIAS_BIN、证书重载钩子、静态订阅与 journald 限额"
     [[ -n $DOMAIN ]] && printf '%s\n' "  · 证书文件：$CERT_DIR_DOMAIN"
@@ -49,7 +49,7 @@ main() {
 
   local backup="$BACKUP_DIR/removed-$(date +%Y%m%d-%H%M%S)" path
   install -d -m 700 "$backup"
-  for path in "$XRAY_CONF_DIR" "$XRAY_UNIT" "$HY2_CONF_DIR" "$HY2_UNIT" "$NGINX_MAIN_CONF" "$NGINX_HTTP_CONF" "$NGINX_SSL_CONF" "$NGINX_INTERNAL_HTTP_CONF" "$NGINX_STREAM_CONF" "$STATE_DIR"; do
+  for path in "$XRAY_CONF_DIR" "$XRAY_UNIT" "$HY2_CONF_DIR" "$HY2_UNIT" "$SINGBOX_CONF_DIR" "$SINGBOX_UNIT" "$NGINX_MAIN_CONF" "$NGINX_HTTP_CONF" "$NGINX_SSL_CONF" "$NGINX_INTERNAL_HTTP_CONF" "$NGINX_STREAM_CONF" "$STATE_DIR"; do
     if [[ -e $path ]]; then cp -a "$path" "$backup/"; fi
   done
 
@@ -64,9 +64,14 @@ main() {
   rm -rf "$HY2_CONF_DIR"
   if getent passwd "$HY2_USER" >/dev/null; then userdel "$HY2_USER" 2>/dev/null || true; fi
 
+  systemctl disable --now sing-box >/dev/null 2>&1 || true
+  rm -f "$SINGBOX_UNIT" "$SINGBOX_BIN"
+  rm -rf "$SINGBOX_CONF_DIR"
+  if getent passwd "$SINGBOX_USER" >/dev/null; then userdel "$SINGBOX_USER" 2>/dev/null || true; fi
+
   systemctl daemon-reload
-  systemctl reset-failed xray hysteria-server >/dev/null 2>&1 || true
-  ok "已卸载 Xray 与 Hysteria2"
+  systemctl reset-failed xray hysteria-server sing-box >/dev/null 2>&1 || true
+  ok "已卸载 Xray / Hysteria2 / sing-box"
 
   rm -f "$CLI_BIN" "$CLI_ALIAS_BIN" "$JOURNALD_CONF" "$CERT_RELOAD_HOOK"
   rm -rf "$SUB_WEB_DIR"

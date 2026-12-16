@@ -16,6 +16,8 @@ source "$HERE/lib/state.sh"
 source "$HERE/lib/nodes.sh"
 # shellcheck source=lib/export.sh
 source "$HERE/lib/export.sh"
+# shellcheck source=lib/singbox.sh
+source "$HERE/lib/singbox.sh"
 
 E2E=1
 SHOW_QR=1
@@ -73,6 +75,9 @@ check_services() {
   fi
   if nodes_has_hy2; then
     units+=(hysteria-server)
+  fi
+  if nodes_has_singbox; then
+    units+=(sing-box)
   fi
 
   local unit
@@ -138,7 +143,31 @@ check_listeners() {
     fi
   done
 
-  for p in $(nodes_list_standalone_ports); do
+  if nodes_has_singbox_shared_443; then
+    if grep -qx -- "127.0.0.1:$NGINX_SB_BRIDGE_PORT" <<<"$tcp" && [[ $(listener_procs "$NGINX_SB_BRIDGE_PORT") == nginx ]]; then
+      pass "Nginx sing-box PP 剥离桥 127.0.0.1:$NGINX_SB_BRIDGE_PORT 正常监听"
+    else
+      fail "Nginx sing-box PP 剥离桥 127.0.0.1:$NGINX_SB_BRIDGE_PORT 未就绪"
+    fi
+  fi
+  if nodes_has_singbox_reality_self; then
+    if grep -qx -- "$NGINX_LISTEN:$NGINX_NOPP_PORT" <<<"$tcp" && [[ $(listener_procs "$NGINX_NOPP_PORT") == nginx ]]; then
+      pass "Nginx sing-box 无 PP 伪装回落端点 $NGINX_LISTEN:$NGINX_NOPP_PORT 正常监听"
+    else
+      fail "Nginx sing-box 无 PP 伪装回落端点 $NGINX_LISTEN:$NGINX_NOPP_PORT 未就绪"
+    fi
+  fi
+
+  for p in $(nodes_list_singbox_loopback_ports); do
+    [[ -n $p ]] || continue
+    if grep -qx -- "127.0.0.1:$p" <<<"$tcp" && [[ $(listener_procs "$p") == sing-box ]]; then
+      pass "sing-box 内部回环 127.0.0.1:$p 正常监听（经 443→10499 分流）"
+    else
+      fail "sing-box 内部回环 127.0.0.1:$p 未由 sing-box 正常监听"
+    fi
+  done
+
+  for p in $(nodes_list_xray_standalone_ports); do
     [[ -n $p ]] || continue
     if [[ $(listener_procs "$p") == xray ]] \
       && { { [[ $XRAY_LISTEN == 0.0.0.0 || $XRAY_LISTEN == :: ]] && grep -qxE "(\*|0\.0\.0\.0|\[::\]):$p" <<<"$tcp"; } \
@@ -146,6 +175,26 @@ check_listeners() {
       pass "Xray 独立公网端口 TCP $p 正常监听（$XRAY_LISTEN:$p）"
     else
       fail "Xray 独立公网端口 TCP $p 未由 xray 正常监听"
+    fi
+  done
+
+  for p in $(nodes_list_singbox_standalone_tcp_ports); do
+    [[ -n $p ]] || continue
+    if [[ $(listener_procs "$p") == sing-box ]] \
+      && { { [[ $XRAY_LISTEN == 0.0.0.0 || $XRAY_LISTEN == :: ]] && grep -qxE "(\*|0\.0\.0\.0|\[::\]):$p" <<<"$tcp"; } \
+           || grep -qx -- "$XRAY_LISTEN:$p" <<<"$tcp"; }; then
+      pass "sing-box 独立公网端口 TCP $p 正常监听（$XRAY_LISTEN:$p）"
+    else
+      fail "sing-box 独立公网端口 TCP $p 未由 sing-box 正常监听"
+    fi
+  done
+
+  for p in $(nodes_list_standalone_udp_ports); do
+    [[ -n $p ]] || continue
+    if ss -Hlun "sport = :$p" 2>/dev/null | grep -q .; then
+      pass "sing-box 独立公网端口 UDP $p 正常监听（TUIC v5）"
+    else
+      fail "sing-box 独立公网端口 UDP $p 上没有监听"
     fi
   done
 }
@@ -223,13 +272,16 @@ check_certificate() {
   else
     fail "证书文件校验未通过（$CERT_FULLCHAIN / $CERT_PRIVKEY）"
   fi
-  if [[ -n ${CDN_DOMAIN:-} ]]; then
-    if openssl x509 -noout -ext subjectAltName -in "$CERT_FULLCHAIN" 2>/dev/null | grep -qiE "(^|[ ,])DNS:${CDN_DOMAIN//./\\.}([,[:space:]]|\$)"; then
-      pass "证书 SAN 已同时覆盖 CDN 子域名 $CDN_DOMAIN"
+  local extra_d san_txt
+  san_txt="$(openssl x509 -noout -ext subjectAltName -in "$CERT_FULLCHAIN" 2>/dev/null || true)"
+  while IFS= read -r extra_d; do
+    [[ -n $extra_d && $extra_d != "$DOMAIN" ]] || continue
+    if grep -qiE "(^|[ ,])DNS:${extra_d//./\\.}([,[:space:]]|\$)" <<<"$san_txt"; then
+      pass "单套证书 SAN 已同时覆盖附加域名 $extra_d"
     else
-      fail "证书 SAN 尚未覆盖 CDN 子域名 $CDN_DOMAIN"
+      fail "单套证书 SAN 尚未覆盖附加域名 $extra_d"
     fi
-  fi
+  done < <(list_local_cert_domains)
   openssl x509 -in "$CERT_FULLCHAIN" -noout -subject -issuer -enddate 2>/dev/null | sed 's/^/       /'
   CERT_FP="$(openssl x509 -in "$CERT_FULLCHAIN" -noout -fingerprint -sha256 2>/dev/null | sed 's/.*=//')"
 }
@@ -291,7 +343,7 @@ check_public_tls() {
     fail "裸连 IP 仍返回了证书"
   fi
 
-  # 外部大站 REALITY 回落真证书校验（覆盖单 443 与独立公网端口）
+  # 外部大站 REALITY / ShadowTLS 回落真证书校验（覆盖单 443 与独立公网端口）
   if [[ -s $NODES_FILE ]] && command -v jq >/dev/null 2>&1; then
     local sni pub_port probe_port s_out s_fp port_note
     while IFS=$'\x1f' read -r sni pub_port; do
@@ -307,13 +359,13 @@ check_public_tls() {
       tls_probe_port 127.0.0.1 "$probe_port" "$sni" "$s_out"
       s_fp="$(served_fingerprint "$s_out" | sed 's/.*=//')"
       if grep -q 'Protocol *: *TLSv1.3' "$s_out" && grep -q 'Verify return code: 0 (ok)' "$s_out" && [[ -n $s_fp && $s_fp != "$CERT_FP" ]]; then
-        pass "外部大站 REALITY ($sni @ ${port_note}) 回落正常：TLS 1.3 + 目标真证书（SHA-256 ${s_fp:0:23}...）"
+        pass "外部大站伪装 ($sni @ ${port_note}) 回落正常：TLS 1.3 + 目标真证书（SHA-256 ${s_fp:0:23}...）"
       else
-        fail "外部大站 REALITY ($sni @ ${port_note}) 回落异常"
+        fail "外部大站伪装 ($sni @ ${port_note}) 回落异常"
       fi
-    done < <(jq -r '.nodes[] | select(.enabled != false and .security == "reality-steal") | [(.sni // ""), ((.public_port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
+    done < <(jq -r '.nodes[] | select(.enabled != false and (.security == "reality-steal" or .security == "steal")) | [(.sni // ""), ((.public_port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
 
-    # 独立端口 TLS 抗探测校验（rejectUnknownSni 生效，未知 SNI 绝不吐证书）
+    # 独立端口 Xray TLS 抗探测校验（rejectUnknownSni 生效，未知 SNI 绝不吐证书）
     local sp_id sp_port sp_wrong
     while IFS=$'\x1f' read -r sp_id sp_port; do
       [[ -n $sp_id && ${sp_port:-0} -gt 0 ]] || continue
@@ -324,7 +376,7 @@ check_public_tls() {
       else
         fail "独立端口 [${sp_id}] TCP ${sp_port} 对未知 SNI 仍返回了证书"
       fi
-    done < <(jq -r '.nodes[] | select(.enabled != false and .security == "tls" and .proto != "hysteria2" and (.public_port // 0) > 0) | [.id, ((.public_port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
+    done < <(jq -r '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "xray") and .security == "tls" and (.public_port // 0) > 0) | [.id, ((.public_port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
   fi
 }
 
@@ -411,8 +463,29 @@ EOF
   fi
 }
 
+_run_singbox_e2e_cfg() { # _run_singbox_e2e_cfg <标签> <配置文件> <socks端口>
+  local label=$1 cfg=$2 socks=$3 pid='' code='' exit_ip=''
+  [[ -x $SINGBOX_BIN ]] || { fail "[$label] 未找到 $SINGBOX_BIN，无法执行端到端测试"; return 0; }
+  rm -f "$WORK_DIR/trace.txt" "$WORK_DIR/sb-client.log"
+  "$SINGBOX_BIN" run -c "$cfg" >"$WORK_DIR/sb-client.log" 2>&1 &
+  pid=$!
+  if wait_for_listener "$socks" 75; then
+    code="$(curl -s --max-time 25 -x "socks5h://127.0.0.1:$socks" -o "$WORK_DIR/trace.txt" -w '%{http_code}' \
+      https://www.cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
+  fi
+  kill "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+  exit_ip="$(awk -F= '/^ip=/ { print $2; exit }' "$WORK_DIR/trace.txt" 2>/dev/null || true)"
+  if [[ $code == 200 && -n $exit_ip ]]; then
+    pass "[$label] 端到端代理实测成功（出口 IP $exit_ip）"
+  else
+    fail "[$label] 端到端代理失败（HTTP “${code:-无}”，出口 IP “${exit_ip:-无}”）"
+    sed -n '1,12p' "$WORK_DIR/sb-client.log" >&2 || true
+  fi
+}
+
 check_e2e() {
-  section "端到端代理实测（覆盖 nodes.json 中全部已启用节点）"
+  section "端到端代理实测（覆盖 nodes.json 中全部已启用节点：Xray / Hysteria2 / sing-box）"
   local address="${PUBLIC_IP:-127.0.0.1}" socks http
   if ! timeout 5 bash -c "exec 3<>/dev/tcp/$address/$XRAY_PORT" 2>/dev/null; then address=127.0.0.1; fi
 
@@ -423,17 +496,52 @@ check_e2e() {
   pq_enc="$(pq_key_field vless_encryption)"
   pq_verify="$(pq_key_field mldsa65_verify)"
 
-  local id proto tr sec feat sni port pub_port eff_port path pbk sid srv eff_sid label cfg
-  while IFS=$'\x1f' read -r id proto tr sec feat sni port pub_port path pbk sid; do
+  local id engine proto tr sec feat sni port pub_port eff_port path pbk sid ss_key srv eff_sid label cfg
+  while IFS=$'\x1f' read -r id engine proto tr sec feat sni port pub_port path pbk sid ss_key; do
     [[ -n $id ]] || continue
     if [[ $proto == hysteria2 ]]; then
       _run_hy2_e2e "${_uname:-default}" "$u_pass"
       continue
     fi
     if [[ -z $sni ]]; then
-      if [[ $tr == tcp ]]; then sni="$DOMAIN"; else sni="${CDN_DOMAIN:-$DOMAIN}"; fi
+      if [[ $tr == tcp || $proto == tuic || $proto == anytls ]]; then sni="$DOMAIN"; else sni="${CDN_DOMAIN:-$DOMAIN}"; fi
     fi
     if (( ${pub_port:-0} > 0 )); then eff_port="$pub_port"; else eff_port="$XRAY_PORT"; fi
+
+    if [[ $engine == sing-box ]]; then
+      if [[ $proto == tuic ]]; then
+        srv='127.0.0.1'
+        [[ $XRAY_LISTEN != 0.0.0.0 && $XRAY_LISTEN != :: ]] && srv="$XRAY_LISTEN"
+      elif [[ $proto == anytls ]]; then
+        srv='127.0.0.1'
+      else
+        srv="$address"
+        if (( ${pub_port:-0} > 0 )) && ! timeout 3 bash -c "exec 3<>/dev/tcp/$srv/$eff_port" 2>/dev/null; then
+          srv='127.0.0.1'
+        fi
+      fi
+      if [[ $sec == reality-self ]]; then
+        eff_sid="${u_sid:-$SHORT_ID}"
+        [[ -n $pbk ]] || pbk="$PUBLIC_KEY"
+      else
+        eff_sid="$sid"
+      fi
+      socks="$(free_port_from 18080)"
+      cfg="$WORK_DIR/e2e-sb-${id}.json"
+      render_singbox_node_e2e_json "$cfg" "$srv" "$eff_port" "$proto" "$tr" "$sec" "$feat" "$sni" "$path" \
+        "$pbk" "$eff_sid" "${u_uuid:-$UUID}" "$u_pass" "$ss_key" "$socks"
+      label="${id} [sing-box] ${proto^^}"
+      [[ $proto == shadowtls || $sec == reality-steal ]] && label+=":${sni}"
+      if [[ $proto == tuic ]]; then
+        label+=" [独立UDP:${eff_port}]"
+      elif (( ${pub_port:-0} > 0 )); then
+        label+=" [独立TCP:${eff_port}]"
+      else
+        label+=" [共用443→10499]"
+      fi
+      _run_singbox_e2e_cfg "$label" "$cfg" "$socks"
+      continue
+    fi
 
     if [[ $sec == reality-self ]]; then
       srv="$address"

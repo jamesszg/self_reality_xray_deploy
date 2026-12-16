@@ -65,6 +65,17 @@ _restore_prev_hy2() {
   fi
 }
 
+_restore_prev_singbox() {
+  local prev_dir=$1
+  warn "正在回滚旧版 sing-box 二进制..."
+  if [[ -x $prev_dir/sing-box ]]; then
+    atomic_install 755 root:root "$prev_dir/sing-box" "$SINGBOX_BIN"
+  fi
+  if systemctl list-unit-files sing-box.service >/dev/null 2>&1; then
+    systemctl restart sing-box >/dev/null 2>&1 || true
+  fi
+}
+
 cmd_update() {
   need_root
   local target='all' check_only=0 force=0 arg
@@ -72,15 +83,17 @@ cmd_update() {
     case $arg in
       --check) check_only=1 ;;
       --force) force=1 ;;
-      all | xray | hy2 | hysteria | geo) target=$arg ;;
-      *) die "未知 update 参数：$arg（用法：${CLI_NAME} update [all|xray|hy2|geo] [--check] [--force]）" ;;
+      all | xray | hy2 | hysteria | singbox | sing-box | geo) target=$arg ;;
+      *) die "未知 update 参数：$arg（用法：${CLI_NAME} update [all|xray|hy2|singbox|geo] [--check] [--force]）" ;;
     esac
   done
   [[ $target == hysteria ]] && target=hy2
+  [[ $target == sing-box ]] && target=singbox
 
-  local x_have x_want='' h_have h_want_tag='' h_want_ver=''
+  local x_have x_want='' h_have h_want_tag='' h_want_ver='' s_have s_want=''
   x_have="$(xray_installed_version || true)"
   h_have="$(hy2_installed_version || true)"
+  s_have="$(singbox_installed_version || true)"
 
   if [[ $target == all || $target == xray ]]; then
     x_want="${XRAY_VERSION#v}"
@@ -98,6 +111,12 @@ cmd_update() {
       fi
     fi
   fi
+  if [[ $target == all || $target == singbox ]]; then
+    if [[ -x $SINGBOX_BIN ]] || nodes_has_singbox; then
+      s_want="${SINGBOX_VERSION#v}"
+      [[ -n $s_want ]] || s_want="$(singbox_latest_version || true)"
+    fi
+  fi
 
   if (( check_only )); then
     section "组件版本检查（--check 仅检查不改动）"
@@ -106,6 +125,11 @@ cmd_update() {
       printf '  Hysteria2 : 当前 %-12s | 最新 %s\n' "${h_have:-未安装}" "${h_want_ver:-查询失败}"
     else
       printf '  Hysteria2 : 未启用\n'
+    fi
+    if [[ -x $SINGBOX_BIN ]] || nodes_has_singbox; then
+      printf '  sing-box  : 当前 %-12s | 最新 %s\n' "${s_have:-未安装}" "${s_want:-查询失败}"
+    else
+      printf '  sing-box  : 未启用\n'
     fi
     return 0
   fi
@@ -116,12 +140,13 @@ cmd_update() {
   install -d -m 700 "$prev_dir"
   if [[ -x $XRAY_BIN ]]; then cp -a "$XRAY_BIN" "$prev_dir/xray"; fi
   if [[ -x $HY2_BIN ]]; then cp -a "$HY2_BIN" "$prev_dir/hysteria"; fi
+  if [[ -x $SINGBOX_BIN ]]; then cp -a "$SINGBOX_BIN" "$prev_dir/sing-box"; fi
   local gf
   for gf in "$XRAY_ASSET_DIR"/geo*.dat; do
     if [[ -f $gf ]]; then cp -a "$gf" "$prev_dir/"; fi
   done
 
-  local xray_updated=0 hy2_updated=0 geo_updated=0
+  local xray_updated=0 hy2_updated=0 singbox_updated=0 geo_updated=0
 
   # 1. Xray-core 升级
   if [[ $target == all || $target == xray ]]; then
@@ -155,8 +180,8 @@ cmd_update() {
             die "新版 Xray-core 启动后回环端口 127.0.0.1:${p} 未监听，已自动回滚到 ${x_have}"
           fi
         done
-        if declare -F nodes_list_standalone_ports >/dev/null 2>&1; then
-          for p in $(nodes_list_standalone_ports); do
+        if declare -F nodes_list_xray_standalone_ports >/dev/null 2>&1; then
+          for p in $(nodes_list_xray_standalone_ports); do
             if ! wait_for_listener "$p" 25; then
               _restore_prev_xray "$prev_dir"
               die "新版 Xray-core 启动后独立公网端口 TCP:${p} 未监听，已自动回滚到 ${x_have}"
@@ -225,14 +250,62 @@ cmd_update() {
     fi
   fi
 
-  # 若核心有更新且已部署，刷新客户端导出（兼容未来 Xray 客户端字段变更）
-  if (( xray_updated || hy2_updated )) && [[ -n $DOMAIN ]] && parse_credentials_file "$CRED_FILE" 0; then
+  # 4. sing-box 升级
+  if [[ $target == all || $target == singbox ]]; then
+    if [[ ! -x $SINGBOX_BIN ]] && ! nodes_has_singbox; then
+      log "当前未安装或未启用 sing-box，跳过 sing-box 升级"
+    elif [[ -z $s_want ]]; then
+      warn "无法查询最新版 sing-box（请检查到 github.com 的连通性），跳过 sing-box 升级"
+    elif [[ $s_have == "$s_want" ]] && (( ! force )); then
+      ok "sing-box ${s_have} 已是最新"
+    else
+      if ! download_singbox "$s_want"; then
+        _restore_prev_singbox "$prev_dir"
+        die "sing-box v${s_want} 下载或校验失败，已保留原版本"
+      fi
+      if [[ -f $SINGBOX_CONF ]]; then
+        if ! "$SINGBOX_BIN" check -c "$SINGBOX_CONF" >/dev/null 2>&1; then
+          _restore_prev_singbox "$prev_dir"
+          die "新版 sing-box v${s_want} 无法通过现有配置校验，已自动回滚到 ${s_have}"
+        fi
+      fi
+      if systemctl is-active --quiet sing-box 2>/dev/null || nodes_has_singbox; then
+        if ! systemctl restart sing-box; then
+          _restore_prev_singbox "$prev_dir"
+          die "新版 sing-box v${s_want} 重启失败，已自动回滚到 ${s_have}"
+        fi
+        local sp
+        for sp in $(nodes_list_singbox_loopback_ports) $(nodes_list_singbox_standalone_tcp_ports); do
+          if ! wait_for_listener "$sp" 25; then
+            _restore_prev_singbox "$prev_dir"
+            die "新版 sing-box 启动后 TCP :${sp} 未监听，已自动回滚到 ${s_have}"
+          fi
+        done
+        for sp in $(nodes_list_standalone_udp_ports); do
+          local j ok_s_udp=0
+          for ((j = 0; j < 30; j++)); do
+            if ss -Hlun "sport = :$sp" 2>/dev/null | grep -q .; then ok_s_udp=1; break; fi
+            sleep 0.2
+          done
+          if (( ! ok_s_udp )); then
+            _restore_prev_singbox "$prev_dir"
+            die "新版 sing-box 启动后 UDP :${sp} 未监听，已自动回滚到 ${s_have}"
+          fi
+        done
+      fi
+      singbox_updated=1
+      ok "sing-box 已升级：${s_have:-无} → $(singbox_installed_version)"
+    fi
+  fi
+
+  # 若核心有更新且已部署，刷新客户端导出（兼容未来客户端字段变更）
+  if (( xray_updated || hy2_updated || singbox_updated )) && [[ -n $DOMAIN ]] && parse_credentials_file "$CRED_FILE" 0; then
     sync_users_state
     migrate_legacy_to_nodes
     generate_all_client_exports
   fi
 
-  if (( ! xray_updated && ! hy2_updated && ! geo_updated )); then
+  if (( ! xray_updated && ! hy2_updated && ! singbox_updated && ! geo_updated )); then
     ok "全部目标组件均已是最新状态"
   else
     ok "安全热升级完成（建议运行 “${CLI_NAME} verify” 做一次全链路体检）"

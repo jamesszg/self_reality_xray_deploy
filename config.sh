@@ -7,7 +7,7 @@
 #   3. 内置默认值（不含任何写死的个人域名或密钥）
 
 readonly PROJECT_NAME="self_reality_xray_deploy"
-readonly PROJECT_VERSION="1.2.0"
+readonly PROJECT_VERSION="2.0.0"
 readonly BUNDLE_NAME="self_reality_xray_deploy.run"
 readonly CLI_NAME="srd"
 readonly CLI_BIN="/usr/local/bin/srd"
@@ -23,7 +23,7 @@ readonly SETTINGS=(
   XHTTP_PATH WS_PATH TROJAN_PATH
   SITE_MODE SITE_PROXY_URL SITE_CUSTOM_SRC
   ENABLE_SUB SUB_TOKEN
-  XRAY_LISTEN NGINX_LISTEN ACME_CA CERT_KEYLENGTH XRAY_FINGERPRINT XRAY_VERSION HY2_VERSION CERT_RENEW_WINDOW_DAYS XRAY_USER
+  XRAY_LISTEN NGINX_LISTEN ACME_CA CERT_KEYLENGTH XRAY_FINGERPRINT XRAY_VERSION HY2_VERSION SINGBOX_VERSION CERT_RENEW_WINDOW_DAYS XRAY_USER
   MAX_TIME_DIFF BLOCK_BITTORRENT OUTBOUND_DOMAIN_STRATEGY
   WEBROOT CERT_DIR ACME_HOME XRAY_BIN XRAY_CONF_DIR XRAY_ASSET_DIR CRED_FILE LOG_DIR
 )
@@ -57,6 +57,11 @@ readonly HY2_CONF_DIR=/etc/hysteria
 readonly HY2_CONF=/etc/hysteria/config.yaml
 readonly HY2_UNIT=/etc/systemd/system/hysteria-server.service
 readonly HY2_USER=hysteria
+readonly SINGBOX_BIN=/usr/local/bin/sing-box
+readonly SINGBOX_CONF_DIR=/etc/sing-box
+readonly SINGBOX_CONF=/etc/sing-box/config.json
+readonly SINGBOX_UNIT=/etc/systemd/system/sing-box.service
+readonly SINGBOX_USER=sing-box
 readonly CERT_GROUP=ssl-cert
 readonly CERT_RELOAD_HOOK=/usr/local/lib/self_reality_xray_deploy/cert-reload.sh
 readonly CERT_RELOAD_CMD="$CERT_RELOAD_HOOK"
@@ -67,9 +72,13 @@ readonly XRAY_STEAL_PORT_START=10444
 readonly XRAY_XHTTP_PORT=10451
 readonly XRAY_WS_PORT=10452
 readonly XRAY_TROJAN_PORT=10453
+readonly NGINX_SB_BRIDGE_PORT=10499
+readonly SB_PORT_START=10501
+readonly NGINX_NOPP_PORT=8444
 readonly NGINX_INTERNAL_HTTP_PORT=8080
-# 独立公网端口适配池（全部兼容 Cloudflare HTTPS 代理端口，绕开单 443 时优先从中分配）
+# 独立公网 TCP/UDP 端口适配池（绕开单 443 或为非 Hy2 的 UDP 协议分配时优先从中选取）
 readonly STANDALONE_PORT_POOL=(2053 2083 2087 2096)
+readonly STANDALONE_UDP_PORT_POOL=(2053 2083 2087 2096 8443)
 
 # 两级依赖：Stage 0 入口引导包 vs 功能组件包
 readonly BOOTSTRAP_PACKAGES=(curl ca-certificates openssl jq unzip iproute2 tar gzip procps)
@@ -159,6 +168,7 @@ load_settings() {
   # 安全、协议与行为设置
   XRAY_VERSION="${XRAY_VERSION:-}"
   HY2_VERSION="${HY2_VERSION:-}"
+  SINGBOX_VERSION="${SINGBOX_VERSION:-}"
   XRAY_FINGERPRINT="${XRAY_FINGERPRINT:-chrome}"
   CERT_RENEW_WINDOW_DAYS="${CERT_RENEW_WINDOW_DAYS:-20}"
   CERT_KEYLENGTH="${CERT_KEYLENGTH:-ec-384}"

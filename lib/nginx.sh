@@ -89,7 +89,7 @@ EOF
 }
 EOF
     local dom
-    for dom in "$DOMAIN" ${CDN_DOMAIN:+"$CDN_DOMAIN"}; do
+    while IFS= read -r dom; do
       [[ -n $dom ]] || continue
       cat <<EOF
 
@@ -112,7 +112,7 @@ EOF
     }
 }
 EOF
-    done
+    done < <(list_local_cert_domains)
   } >"$dest"
 }
 
@@ -195,11 +195,13 @@ nginx_http2_directives() {
   if (( NGINX_MAJOR > 1 || (NGINX_MAJOR == 1 && (NGINX_MINOR > 25 || (NGINX_MINOR == 25 && NGINX_PATCH >= 1))) )); then
     LISTEN_DEFAULT_LINE="    listen ${NGINX_LISTEN}:${NGINX_PORT} ssl proxy_protocol default_server;"
     LISTEN_LINE="    listen ${NGINX_LISTEN}:${NGINX_PORT} ssl proxy_protocol;"
+    LISTEN_NOPP_LINE="    listen ${NGINX_LISTEN}:${NGINX_NOPP_PORT} ssl;"
     HTTP2_LINE='    http2 on;'
     style='独立的 http2 指令 + proxy_protocol'
   else
     LISTEN_DEFAULT_LINE="    listen ${NGINX_LISTEN}:${NGINX_PORT} ssl http2 proxy_protocol default_server;"
     LISTEN_LINE="    listen ${NGINX_LISTEN}:${NGINX_PORT} ssl http2 proxy_protocol;"
+    LISTEN_NOPP_LINE="    listen ${NGINX_LISTEN}:${NGINX_NOPP_PORT} ssl http2;"
     HTTP2_LINE='    # HTTP/2 在上面的 listen 行启用（nginx 低于 1.25.1）'
     style='listen 行上的 http2 + proxy_protocol（nginx 低于 1.25.1）'
   fi
@@ -313,7 +315,7 @@ EOF
 EOF
             ;;
         esac
-      done < <(jq -r '.nodes[] | select(.enabled != false and .security == "tls" and .proto != "hysteria2" and (.public_port // 0) == 0) | [(.id // ""), (.proto // ""), (.transport // ""), ((.port // 0)|tostring), (.path // "")] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
+      done < <(jq -r '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "xray") and .security == "tls" and (.public_port // 0) == 0) | [(.id // ""), (.proto // ""), (.transport // ""), ((.port // 0)|tostring), (.path // "")] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
     fi
 
     if [[ ${ENABLE_SUB:-0} == 1 && -n ${SUB_TOKEN:-} ]]; then
@@ -332,6 +334,30 @@ EOF
 
     _emit_camouflage_locations
     printf '}\n'
+
+    # 若启用了 sing-box 自偷 REALITY，额外在 127.0.0.1:8444 暴露无 proxy_protocol 的伪装回落端点
+    if declare -F nodes_has_singbox_reality_self >/dev/null 2>&1 && nodes_has_singbox_reality_self; then
+      cat <<EOF
+
+# sing-box 自偷 REALITY 专属无 proxy_protocol 伪装回落端点（仅监听本机回环）
+server {
+${LISTEN_NOPP_LINE}
+${HTTP2_LINE}
+    server_name ${server_names};
+    server_tokens off;
+
+    ssl_certificate     ${CERT_FULLCHAIN};
+    ssl_certificate_key ${CERT_PRIVKEY};
+    ssl_protocols TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:REALITY_SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+EOF
+      _emit_camouflage_locations
+      printf '}\n'
+    fi
   } >"$dest"
 }
 
@@ -377,10 +403,11 @@ EOF
   enable_vhost "$tmp" "$NGINX_INTERNAL_HTTP_CONF"
 }
 
-# 生成 Nginx stream SNI 分流配置（按 nodes.json 中所有 REALITY 节点 + 主/CDN 域名动态构建）
+# 生成 Nginx stream SNI 分流配置（单 TCP 443 同时承接 Xray REALITY 与 sing-box 协议，通过内部 10499 PP 剥离桥零损兼容）
 render_nginx_stream_conf() { # render_nginx_stream_conf <输出文件>
   local dest=$1
-  local nginx_target domain_mapped=0 cdn_mapped=0
+  local nginx_target domain_mapped=0 cdn_mapped=0 has_sb_bridge=0
+  local -a sb_map_lines=()
   case $NGINX_LISTEN in
     0.0.0.0) nginx_target="127.0.0.1:$NGINX_PORT" ;;
     ::) nginx_target="[::1]:$NGINX_PORT" ;;
@@ -390,21 +417,33 @@ render_nginx_stream_conf() { # render_nginx_stream_conf <输出文件>
 
   {
     cat <<EOF
-# Managed by self_reality_xray_deploy -- TCP ${XRAY_PORT} Nginx stream SNI 分流层。
-# 不解密 TLS：仅读取明文 ClientHello SNI 并透传 PROXY protocol v1。
+# Managed by self_reality_xray_deploy -- TCP ${XRAY_PORT} Nginx stream SNI 分流层（多引擎：Xray + sing-box）。
+# 不解密 TLS：读取明文 ClientHello SNI；Xray 与 8443 保留 PROXY protocol v1；
+# sing-box 共用 443 节点经本机 127.0.0.1:${NGINX_SB_BRIDGE_PORT} 自动剥离 PP 头后纯 TCP 转发。
 # 裸 IP 或未知 SNI 转发至 ${nginx_target} 触发 ssl_reject_handshake on（绝不吐证书）。
 
 stream {
     map \$ssl_preread_server_name \$srd_backend {
 EOF
     if [[ -s ${NODES_FILE:-} ]] && command -v jq >/dev/null 2>&1; then
-      local sni port
+      local eng sni port
+      # 1. Xray 单 443 REALITY 节点直连回环（保留 proxy_protocol）
       while IFS=$'\x1f' read -r sni port; do
         [[ -n $sni && -n $port && $port != 0 ]] || continue
         printf '        %s  127.0.0.1:%s;\n' "$sni" "$port"
         [[ ${sni,,} == "$DOMAIN" ]] && domain_mapped=1
         [[ -n ${CDN_DOMAIN:-} && ${sni,,} == "$CDN_DOMAIN" ]] && cdn_mapped=1
-      done < <(jq -r '.nodes[] | select(.enabled != false and (.public_port // 0) == 0 and (.security == "reality-self" or .security == "reality-steal")) | [(.sni // ""), ((.port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
+      done < <(jq -r '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "xray") and (.public_port // 0) == 0 and (.security == "reality-self" or .security == "reality-steal")) | [(.sni // ""), ((.port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
+
+      # 2. sing-box 单 443 TCP 节点（AnyTLS / ShadowTLS v3 / sing-box REALITY）经 10499 PP 剥离桥路由
+      while IFS=$'\x1f' read -r sni port; do
+        [[ -n $sni && -n $port && $port != 0 ]] || continue
+        printf '        %s  127.0.0.1:%s;\n' "$sni" "$NGINX_SB_BRIDGE_PORT"
+        sb_map_lines+=("        ${sni}  127.0.0.1:${port};")
+        has_sb_bridge=1
+        [[ ${sni,,} == "$DOMAIN" ]] && domain_mapped=1
+        [[ -n ${CDN_DOMAIN:-} && ${sni,,} == "$CDN_DOMAIN" ]] && cdn_mapped=1
+      done < <(jq -r '.nodes[] | select(.enabled != false and ((.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)) == "sing-box") and .proto != "tuic" and (.public_port // 0) == 0) | [(.sni // ""), ((.port // 0)|tostring)] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true)
     fi
     if (( ! domain_mapped )); then
       printf '        %s  %s;\n' "$DOMAIN" "$nginx_target"
@@ -415,6 +454,16 @@ EOF
     cat <<EOF
         default  ${nginx_target};
     }
+EOF
+    if (( has_sb_bridge )); then
+      printf '\n    map $ssl_preread_server_name $srd_sb_backend {\n'
+      local sline
+      for sline in "${sb_map_lines[@]}"; do
+        printf '%s\n' "$sline"
+      done
+      printf '        default  127.0.0.1:1;\n    }\n'
+    fi
+    cat <<EOF
 
     server {
 EOF
@@ -444,8 +493,22 @@ EOF
         proxy_connect_timeout 5s;
         proxy_timeout 10m;
     }
-}
 EOF
+    if (( has_sb_bridge )); then
+      cat <<EOF
+
+    # sing-box 内部 PROXY protocol 剥离桥：接收 443 转发的 PP v1 头并自动剥离，以纯净原始 TCP 投递给 sing-box
+    server {
+        listen 127.0.0.1:${NGINX_SB_BRIDGE_PORT} proxy_protocol;
+        ssl_preread on;
+        proxy_socket_keepalive on;
+        proxy_pass \$srd_sb_backend;
+        proxy_connect_timeout 5s;
+        proxy_timeout 10m;
+    }
+EOF
+    fi
+    printf '}\n'
   } >"$dest"
 }
 

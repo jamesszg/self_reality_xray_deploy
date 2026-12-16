@@ -14,17 +14,32 @@ _format_uri_host() {
   if [[ $1 == *:* && $1 != \[*\] ]]; then printf '[%s]' "$1"; else printf '%s' "$1"; fi
 }
 
-# 生成唯一、可读的客户端节点显示名称（保证多节点及独立端口节点在 Clash / sing-box 中绝不重名）
-_node_remark_base() { # <id> <proto> <transport> <security> <feature> <sni> [pub_port=0]
-  local id=$1 proto=$2 transport=$3 security=$4 feature=$5 sni=$6 pub_port="${7:-0}"
-  local prefix="${DOMAIN%%.*}" pq_sfx='' port_sfx='' tr_tag=''
+# 生成唯一、可读的客户端节点显示名称（保证多引擎多节点及独立端口节点在 Clash / sing-box 中绝不重名）
+_node_remark_base() { # <id> <proto> <transport> <security> <feature> <sni> [pub_port=0] [engine=""]
+  local id=$1 proto=$2 transport=$3 security=$4 feature=$5 sni=$6 pub_port="${7:-0}" engine="${8:-}"
+  local prefix="${DOMAIN%%.*}" pq_sfx='' port_sfx='' eng_sfx='' tr_tag=''
   [[ $feature == *vlessenc* || $feature == *mldsa65* ]] && pq_sfx='-PQ'
   if (( pub_port > 0 )); then port_sfx="-P${pub_port}"; fi
+  [[ $engine == sing-box && $proto == vless ]] && eng_sfx='-SB'
 
-  if [[ $proto == hysteria2 ]]; then
-    printf 'Hysteria2-%s\n' "$prefix"
-    return 0
-  fi
+  case $proto in
+    hysteria2)
+      printf 'Hysteria2-%s\n' "$prefix"
+      return 0
+      ;;
+    tuic)
+      printf 'TUIC5-%s-%s%s\n' "$prefix" "$id" "$port_sfx"
+      return 0
+      ;;
+    anytls)
+      printf 'AnyTLS-%s-%s%s\n' "${sni%%.*}" "$id" "$port_sfx"
+      return 0
+      ;;
+    shadowtls)
+      printf 'ShadowTLS-%s-%s%s\n' "$sni" "$id" "$port_sfx"
+      return 0
+      ;;
+  esac
 
   case $transport in
     tcp) tr_tag='TCP' ;;
@@ -37,16 +52,16 @@ _node_remark_base() { # <id> <proto> <transport> <security> <feature> <sni> [pub
   case $security in
     reality-self)
       if [[ $transport == tcp ]]; then
-        printf 'Reality-Self-%s%s%s\n' "$prefix" "$pq_sfx" "$port_sfx"
+        printf 'Reality-Self-%s%s%s%s\n' "$prefix" "$eng_sfx" "$pq_sfx" "$port_sfx"
       else
-        printf 'Reality-Self-%s-%s%s%s\n' "$tr_tag" "$prefix" "$pq_sfx" "$port_sfx"
+        printf 'Reality-Self-%s-%s%s%s%s\n' "$tr_tag" "$prefix" "$eng_sfx" "$pq_sfx" "$port_sfx"
       fi
       ;;
     reality-steal)
       if [[ $transport == tcp ]]; then
-        printf 'Reality-%s%s%s\n' "$sni" "$pq_sfx" "$port_sfx"
+        printf 'Reality-%s%s%s%s\n' "$sni" "$eng_sfx" "$pq_sfx" "$port_sfx"
       else
-        printf 'Reality-%s-%s%s%s\n' "$tr_tag" "$sni" "$pq_sfx" "$port_sfx"
+        printf 'Reality-%s-%s%s%s%s\n' "$tr_tag" "$sni" "$eng_sfx" "$pq_sfx" "$port_sfx"
       fi
       ;;
     *)
@@ -187,17 +202,120 @@ detect_client_auth_field() {
   CLIENT_AUTH_FIELD='publicKey'
 }
 
-# 通用节点分享链接构造器（覆盖 VLESS / VMess / Trojan / Hysteria2 全部组合及独立公网端口）
+# 渲染单节点 sing-box 客户端测试 JSON（供 verify.sh 对 AnyTLS / TUIC v5 / ShadowTLS v3 / sing-box REALITY 实测 E2E）
+render_singbox_node_e2e_json() {
+  # <dest> <server> <eff_port> <proto> <transport> <security> <feature> <sni> <path> <pbk> <sid> <u_uuid> <u_pass> <ss_key> <socks>
+  local dest=$1 server=$2 eff_port=$3 proto=$4 transport=$5 security=$6 feature=$7 sni=$8 path=$9
+  local pbk=${10} sid=${11} u_uuid=${12} u_pass=${13} ss_key=${14} socks=${15}
+
+  jq -n \
+    --arg server "$server" --argjson port "$eff_port" \
+    --arg proto "$proto" --arg transport "$transport" --arg security "$security" --arg feature "$feature" \
+    --arg sni "$sni" --arg path "$path" --arg fp "$XRAY_FINGERPRINT" \
+    --arg pbk "$pbk" --arg sid "$sid" --arg uuid "$u_uuid" --arg pass "$u_pass" --arg ss_key "$ss_key" \
+    --argjson socks "$socks" '
+    (
+      if $proto == "anytls" then [{
+        type: "anytls",
+        tag: "proxy",
+        server: $server,
+        server_port: $port,
+        password: $pass,
+        tls: {
+          enabled: true,
+          server_name: $sni,
+          utls: { enabled: true, fingerprint: $fp }
+        }
+      }]
+      elif $proto == "tuic" then [{
+        type: "tuic",
+        tag: "proxy",
+        server: $server,
+        server_port: $port,
+        uuid: $uuid,
+        password: $pass,
+        congestion_control: "bbr",
+        udp_relay_mode: "native",
+        tls: {
+          enabled: true,
+          server_name: $sni,
+          alpn: ["h3"]
+        }
+      }]
+      elif $proto == "shadowtls" then [
+        {
+          type: "shadowsocks",
+          tag: "proxy",
+          method: "2022-blake3-aes-128-gcm",
+          password: $ss_key,
+          detour: "st-out"
+        },
+        {
+          type: "shadowtls",
+          tag: "st-out",
+          server: $server,
+          server_port: $port,
+          version: 3,
+          password: $pass,
+          tls: {
+            enabled: true,
+            server_name: $sni,
+            utls: { enabled: true, fingerprint: $fp }
+          }
+        }
+      ]
+      else [(
+        {
+          type: "vless",
+          tag: "proxy",
+          server: $server,
+          server_port: $port,
+          uuid: $uuid,
+          tls: {
+            enabled: true,
+            server_name: $sni,
+            utls: { enabled: true, fingerprint: $fp },
+            reality: { enabled: true, public_key: $pbk, short_id: $sid }
+          }
+        }
+        + (if ($feature | test("vision")) then { flow: "xtls-rprx-vision" } else {} end)
+        + (if $transport == "grpc" then { transport: { type: "grpc", service_name: $path } } else {} end)
+      )]
+      end
+    ) as $outs |
+    {
+      log: { level: "warn" },
+      inbounds: [{ type: "socks", tag: "socks-in", listen: "127.0.0.1", listen_port: $socks }],
+      outbounds: ($outs + [{ type: "direct", tag: "direct" }]),
+      route: { final: "proxy" }
+    }
+  ' >"$dest"
+}
+
+# 通用节点分享链接构造器（覆盖 Xray / Hysteria2 / sing-box 全协议组合及独立公网端口）
 build_node_uri() {
-  # <server> <eff_port> <proto> <transport> <security> <feature> <sni> <path> <pbk> <sid> <u_name> <u_uuid> <u_pass> <vless_enc> <mldsa_verify> <remark>
+  # <server> <eff_port> <proto> <transport> <security> <feature> <sni> <path> <pbk> <sid> <u_name> <u_uuid> <u_pass> <vless_enc> <mldsa_verify> <remark> [ss_key=""]
   local server=$1 eff_port=$2 proto=$3 transport=$4 security=$5 feature=$6 sni=$7 path=$8
-  local pbk=$9 sid=${10} u_name=${11} u_uuid=${12} u_pass=${13} vless_enc=${14} mldsa_verify=${15} remark=${16}
+  local pbk=$9 sid=${10} u_name=${11} u_uuid=${12} u_pass=${13} vless_enc=${14} mldsa_verify=${15} remark=${16} ss_key="${17:-}"
   local host ep query
   host="$(_format_uri_host "$server")"
 
   case $proto in
     hysteria2)
       printf 'hysteria2://%s:%s@%s:%s/?sni=%s#%s\n' "$u_name" "$u_pass" "$host" "$HY2_PORT" "$DOMAIN" "$remark"
+      ;;
+    anytls)
+      printf 'anytls://%s@%s:%s/?sni=%s&insecure=0#%s\n' "$u_pass" "$host" "$eff_port" "$sni" "$remark"
+      ;;
+    tuic)
+      printf 'tuic://%s:%s@%s:%s/?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=%s&allow_insecure=0#%s\n' \
+        "$u_uuid" "$u_pass" "$host" "$eff_port" "$sni" "$remark"
+      ;;
+    shadowtls)
+      local ss_user_b64 plug_q
+      ss_user_b64="$(printf '2022-blake3-aes-128-gcm:%s' "$ss_key" | base64 -w 0)"
+      plug_q="shadow-tls%3Bhost%3D${sni}%3Bpassword%3D${u_pass}%3Bversion%3D3"
+      printf 'ss://%s@%s:%s?plugin=%s#%s\n' "$ss_user_b64" "$host" "$eff_port" "$plug_q" "$remark"
       ;;
     vless)
       local enc='none'
@@ -273,20 +391,22 @@ build_node_uri() {
   esac
 }
 
-# 读取 nodes.json 中所有已启用节点（ASCII 0x1F 分隔：id proto transport security feature sni port pub_port path pbk sid）
+# 读取 nodes.json 中所有已启用节点（ASCII 0x1F 分隔 13 字段：id engine proto transport security feature sni port pub_port path pbk sid ss_key）
 _iter_enabled_nodes_tsv() {
   if declare -F migrate_legacy_to_nodes >/dev/null 2>&1; then
     migrate_legacy_to_nodes
   fi
   [[ -s ${NODES_FILE:-} ]] && command -v jq >/dev/null 2>&1 || return 0
   jq -r '.nodes[] | select(.enabled != false) | [
-    (.id // ""), (.proto // ""), (.transport // ""), (.security // ""), (.feature // "none"),
+    (.id // ""),
+    (.engine // (if .proto == "hysteria2" then "hy2" elif (.proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then "sing-box" else "xray" end)),
+    (.proto // ""), (.transport // ""), (.security // ""), (.feature // "none"),
     (.sni // ""), ((.port // 0) | tostring), ((.public_port // 0) | tostring),
-    (.path // ""), (.public_key // ""), (.short_id // "")
+    (.path // ""), (.public_key // ""), (.short_id // ""), (.ss_key // "")
   ] | join("\u001f")' "$NODES_FILE" 2>/dev/null || true
 }
 
-# 生成 Clash Verge / Mihomo 全协议 YAML（由 nodes.json 驱动，自动跳过标准 Mihomo 不兼容的后量子节点）
+# 生成 Clash Verge / Mihomo 全协议 YAML（由 nodes.json 驱动，支持 Xray + Hysteria2 + sing-box 全协议，自动跳过后量子）
 write_clash_mihomo_yaml() { # <输出文件> <ip_addr> <u_name> <u_uuid> <u_sid> <u_pass>
   local dest=$1 ip_addr=$2 u_name=$3 u_uuid=$4 u_sid=$5 u_pass=$6
   local tmp="$dest.tmp.$$"
@@ -295,9 +415,9 @@ write_clash_mihomo_yaml() { # <输出文件> <ip_addr> <u_name> <u_uuid> <u_sid>
   if [[ -n $ip_addr && $ip_addr != "$DOMAIN" ]]; then has_ip_node=1; fi
   local -a all_names=() primary_names=()
 
-  local id proto tr sec feat sni port pub_port eff_port path pbk sid eff_sid remark_base
+  local id engine proto tr sec feat sni port pub_port eff_port path pbk sid ss_key eff_sid remark_base
   {
-    while IFS=$'\x1f' read -r id proto tr sec feat sni port pub_port path pbk sid; do
+    while IFS=$'\x1f' read -r id engine proto tr sec feat sni port pub_port path pbk sid ss_key; do
       [[ -n $id ]] || continue
       if [[ $feat == *vlessenc* || $feat == *mldsa65* ]]; then
         printf '  # 提示：节点 [%s] (%s+%s+%s+%s) 启用了后量子特性，标准版 Mihomo 暂不兼容，已跳过。\n\n' \
@@ -306,10 +426,10 @@ write_clash_mihomo_yaml() { # <输出文件> <ip_addr> <u_name> <u_uuid> <u_sid>
       fi
 
       if [[ -z $sni ]]; then
-        if [[ $tr == tcp ]]; then sni="$DOMAIN"; else sni="${CDN_DOMAIN:-$DOMAIN}"; fi
+        if [[ $tr == tcp || $proto == tuic || $proto == anytls ]]; then sni="$DOMAIN"; else sni="${CDN_DOMAIN:-$DOMAIN}"; fi
       fi
       if (( ${pub_port:-0} > 0 )); then eff_port="$pub_port"; else eff_port="$XRAY_PORT"; fi
-      remark_base="$(_node_remark_base "$id" "$proto" "$tr" "$sec" "$feat" "$sni" "${pub_port:-0}")"
+      remark_base="$(_node_remark_base "$id" "$proto" "$tr" "$sec" "$feat" "$sni" "${pub_port:-0}" "$engine")"
 
       if [[ $proto == hysteria2 ]]; then
         [[ -n $u_pass ]] || continue
@@ -324,6 +444,76 @@ write_clash_mihomo_yaml() { # <输出文件> <ip_addr> <u_name> <u_uuid> <u_sid>
     password: "${u_name}:${u_pass}"
     sni: ${DOMAIN}
     udp: true
+
+EOF
+        continue
+      fi
+
+      if [[ $proto == tuic ]]; then
+        [[ -n $u_pass ]] || continue
+        local tuic_srv="${ip_addr:-$DOMAIN}"
+        all_names+=("$remark_base")
+        primary_names+=("$remark_base")
+        cat <<EOF
+  - name: "${remark_base}"
+    type: tuic
+    server: ${tuic_srv}
+    port: ${eff_port}
+    uuid: ${u_uuid}
+    password: "${u_pass}"
+    sni: ${sni}
+    alpn:
+      - h3
+    reduce-rtt: true
+    udp-relay-mode: native
+    congestion-controller: bbr
+    skip-cert-verify: false
+
+EOF
+        continue
+      fi
+
+      if [[ $proto == anytls ]]; then
+        [[ -n $u_pass ]] || continue
+        all_names+=("$remark_base")
+        primary_names+=("$remark_base")
+        cat <<EOF
+  - name: "${remark_base}"
+    type: anytls
+    server: ${sni}
+    port: ${eff_port}
+    password: "${u_pass}"
+    client-fingerprint: ${XRAY_FINGERPRINT}
+    udp: true
+    sni: ${sni}
+    alpn:
+      - h2
+      - http/1.1
+    skip-cert-verify: false
+
+EOF
+        continue
+      fi
+
+      if [[ $proto == shadowtls ]]; then
+        [[ -n $u_pass && -n $ss_key ]] || continue
+        local st_srv="${ip_addr:-$DOMAIN}"
+        all_names+=("$remark_base")
+        primary_names+=("$remark_base")
+        cat <<EOF
+  - name: "${remark_base}"
+    type: shadowsocks
+    server: ${st_srv}
+    port: ${eff_port}
+    cipher: 2022-blake3-aes-128-gcm
+    password: "${ss_key}"
+    udp: true
+    plugin: shadow-tls
+    plugin-opts:
+      host: ${sni}
+      password: "${u_pass}"
+      version: 3
+    client-fingerprint: ${XRAY_FINGERPRINT}
 
 EOF
         continue
@@ -578,11 +768,15 @@ write_singbox_json() { # <输出文件> <primary_addr> <u_name> <u_uuid> <u_sid>
       else ascii_upcase end;
     def node_tag($prefix):
       (if (.public_port // 0) > 0 then ("-P" + (.public_port | tostring)) else "" end) as $psfx |
+      (if ((.engine // "") == "sing-box" and .proto == "vless") then "-SB" else "" end) as $esfx |
       if .proto == "hysteria2" then ("Hysteria2-" + $prefix)
+      elif .proto == "tuic" then ("TUIC5-" + $prefix + "-" + (.id // "") + $psfx)
+      elif .proto == "anytls" then ("AnyTLS-" + (((.sni // $prefix) | split(".")[0])) + "-" + (.id // "") + $psfx)
+      elif .proto == "shadowtls" then ("ShadowTLS-" + (.sni // "") + "-" + (.id // "") + $psfx)
       elif .security == "reality-self" then
-        ((if .transport == "tcp" then ("Reality-Self-" + $prefix) else ("Reality-Self-" + (.transport | tr_label) + "-" + $prefix) end) + $psfx)
+        ((if .transport == "tcp" then ("Reality-Self-" + $prefix) else ("Reality-Self-" + (.transport | tr_label) + "-" + $prefix) end) + $esfx + $psfx)
       elif .security == "reality-steal" then
-        ((if .transport == "tcp" then ("Reality-" + (.sni // "")) else ("Reality-" + (.transport | tr_label) + "-" + (.sni // "")) end) + $psfx)
+        ((if .transport == "tcp" then ("Reality-" + (.sni // "")) else ("Reality-" + (.transport | tr_label) + "-" + (.sni // "")) end) + $esfx + $psfx)
       else
         ((.proto | proto_label) + "-" + (.transport | tr_label) + "-" + $prefix + "-" + (.id // "") + $psfx)
       end;
@@ -593,71 +787,128 @@ write_singbox_json() { # <输出文件> <primary_addr> <u_name> <u_uuid> <u_sid>
           .enabled != false
           and (((.feature // "none") | test("vlessenc|mldsa65")) | not)
           and (.transport != "xhttp")
-          and (if (.proto == "hysteria2" or .proto == "trojan") then ($pass != "") else true end)
+          and (if (.proto == "hysteria2" or .proto == "trojan" or .proto == "anytls" or .proto == "tuic" or .proto == "shadowtls") then ($pass != "") else true end)
+          and (if .proto == "shadowtls" then ((.ss_key // "") != "") else true end)
         ))
       | map(
           . as $n |
           ($n | node_tag($prefix)) as $tag |
-          (if ($n.sni // "") != "" then $n.sni elif $n.transport == "tcp" then $domain else $tls_host end) as $nsni |
+          (if ($n.sni // "") != "" then $n.sni elif ($n.transport == "tcp" or $n.proto == "tuic" or $n.proto == "anytls") then $domain else $tls_host end) as $nsni |
           (if ($n.public_port // 0) > 0 then $n.public_port else $port end) as $eport |
           if $n.proto == "hysteria2" then {
-            type: "hysteria2",
             tag: $tag,
-            server: $server,
-            server_port: $hy2_port,
-            password: ($uname + ":" + $pass),
-            tls: { enabled: true, server_name: $domain }
+            outbounds: [{
+              type: "hysteria2",
+              tag: $tag,
+              server: $server,
+              server_port: $hy2_port,
+              password: ($uname + ":" + $pass),
+              tls: { enabled: true, server_name: $domain }
+            }]
           }
-          elif ($n.security == "reality-self" or $n.security == "reality-steal") then (
-            {
-              type: "vless",
+          elif $n.proto == "tuic" then {
+            tag: $tag,
+            outbounds: [{
+              type: "tuic",
               tag: $tag,
               server: $server,
               server_port: $eport,
               uuid: $uuid,
-              tls: {
-                enabled: true,
-                server_name: $nsni,
-                utls: { enabled: true, fingerprint: $fp },
-                reality: {
+              password: $pass,
+              congestion_control: "bbr",
+              udp_relay_mode: "native",
+              tls: { enabled: true, server_name: $nsni, alpn: ["h3"] }
+            }]
+          }
+          elif $n.proto == "anytls" then {
+            tag: $tag,
+            outbounds: [{
+              type: "anytls",
+              tag: $tag,
+              server: $nsni,
+              server_port: $eport,
+              password: $pass,
+              tls: { enabled: true, server_name: $nsni, utls: { enabled: true, fingerprint: $fp } }
+            }]
+          }
+          elif $n.proto == "shadowtls" then {
+            tag: $tag,
+            outbounds: [
+              {
+                type: "shadowsocks",
+                tag: $tag,
+                method: "2022-blake3-aes-128-gcm",
+                password: $n.ss_key,
+                detour: ($tag + "-st")
+              },
+              {
+                type: "shadowtls",
+                tag: ($tag + "-st"),
+                server: $server,
+                server_port: $eport,
+                version: 3,
+                password: $pass,
+                tls: { enabled: true, server_name: $nsni, utls: { enabled: true, fingerprint: $fp } }
+              }
+            ]
+          }
+          elif ($n.security == "reality-self" or $n.security == "reality-steal") then {
+            tag: $tag,
+            outbounds: [(
+              {
+                type: "vless",
+                tag: $tag,
+                server: $server,
+                server_port: $eport,
+                uuid: $uuid,
+                tls: {
                   enabled: true,
-                  public_key: (if ($n.public_key // "") != "" then $n.public_key else $pbk end),
-                  short_id: (if $n.security == "reality-self" then $sid else ($n.short_id // $sid) end)
+                  server_name: $nsni,
+                  utls: { enabled: true, fingerprint: $fp },
+                  reality: {
+                    enabled: true,
+                    public_key: (if ($n.public_key // "") != "" then $n.public_key else $pbk end),
+                    short_id: (if $n.security == "reality-self" then $sid else ($n.short_id // $sid) end)
+                  }
                 }
               }
-            }
-            + (if (($n.feature // "") | test("vision")) then { flow: "xtls-rprx-vision" } else {} end)
-            + (if $n.transport == "grpc" then { transport: { type: "grpc", service_name: $n.path } } else {} end)
-          )
-          else (
-            (
-              if $n.proto == "vless" then (
-                { type: "vless", tag: $tag, server: $nsni, server_port: $eport, uuid: $uuid }
-                + (if (($n.feature // "") | test("vision")) then { flow: "xtls-rprx-vision" } else {} end)
+              + (if (($n.feature // "") | test("vision")) then { flow: "xtls-rprx-vision" } else {} end)
+              + (if $n.transport == "grpc" then { transport: { type: "grpc", service_name: $n.path } } else {} end)
+            )]
+          }
+          else {
+            tag: $tag,
+            outbounds: [(
+              (
+                if $n.proto == "vless" then (
+                  { type: "vless", tag: $tag, server: $nsni, server_port: $eport, uuid: $uuid }
+                  + (if (($n.feature // "") | test("vision")) then { flow: "xtls-rprx-vision" } else {} end)
+                )
+                elif $n.proto == "vmess" then { type: "vmess", tag: $tag, server: $nsni, server_port: $eport, uuid: $uuid, security: "auto" }
+                else { type: "trojan", tag: $tag, server: $nsni, server_port: $eport, password: $pass }
+                end
               )
-              elif $n.proto == "vmess" then { type: "vmess", tag: $tag, server: $nsni, server_port: $eport, uuid: $uuid, security: "auto" }
-              else { type: "trojan", tag: $tag, server: $nsni, server_port: $eport, password: $pass }
-              end
-            )
-            + {
-              tls: {
-                enabled: true,
-                server_name: $nsni,
-                alpn: (if $n.transport == "grpc" then ["h2"] else ["http/1.1"] end),
-                utls: { enabled: true, fingerprint: $fp }
+              + {
+                tls: {
+                  enabled: true,
+                  server_name: $nsni,
+                  alpn: (if $n.transport == "grpc" then ["h2"] else ["http/1.1"] end),
+                  utls: { enabled: true, fingerprint: $fp }
+                }
               }
-            }
-            + (
-              if $n.transport == "grpc" then { transport: { type: "grpc", service_name: $n.path } }
-              elif $n.transport == "ws" then { transport: { type: "ws", path: $n.path, headers: { Host: $nsni } } }
-              else {}
-              end
-            )
-          )
+              + (
+                if $n.transport == "grpc" then { transport: { type: "grpc", service_name: $n.path } }
+                elif $n.transport == "ws" then { transport: { type: "ws", path: $n.path, headers: { Host: $nsni } } }
+                else {}
+                end
+              )
+            )]
+          }
           end
         )
-    ) as $proxy_outbounds |
-    ($proxy_outbounds | map(.tag)) as $tags |
+    ) as $proxy_entries |
+    ($proxy_entries | map(.tag)) as $tags |
+    ($proxy_entries | map(.outbounds) | add // []) as $proxy_outbounds |
     {
       log: { level: "warn" },
       inbounds: [{ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: 2080 }],
@@ -707,26 +958,30 @@ generate_user_exports() { # generate_user_exports <user_name> <ip_addr>
   : >"$tmp_raw_uris"
 
   local primary_uri='' primary_dom_uri='' steal_cnt=0 total_nodes=0 first_xray_json=''
-  local id proto tr sec feat sni port pub_port eff_port path pbk sid eff_sid remark_base
+  local id engine proto tr sec feat sni port pub_port eff_port path pbk sid ss_key eff_sid remark_base
   local u_ip u_dom slug x_file feat_label port_label
 
   {
     echo "# self_reality_xray_deploy 客户端分享链接（用户：${u_name}，不含服务端私钥）"
     echo "# 生成时间：$(date -u +%Y-%m-%dT%H:%M:%SZ) | 主域名：$DOMAIN${CDN_DOMAIN:+ | CDN子域名：$CDN_DOMAIN} | 主入口端口：$XRAY_PORT"
 
-    while IFS=$'\x1f' read -r id proto tr sec feat sni port pub_port path pbk sid; do
+    while IFS=$'\x1f' read -r id engine proto tr sec feat sni port pub_port path pbk sid ss_key; do
       [[ -n $id ]] || continue
       if [[ -z $sni ]]; then
-        if [[ $tr == tcp ]]; then sni="$DOMAIN"; else sni="${CDN_DOMAIN:-$DOMAIN}"; fi
+        if [[ $tr == tcp || $proto == tuic || $proto == anytls ]]; then sni="$DOMAIN"; else sni="${CDN_DOMAIN:-$DOMAIN}"; fi
       fi
       if (( ${pub_port:-0} > 0 )); then
         eff_port="$pub_port"
-        port_label="独立公网 TCP ${eff_port}"
+        if [[ $proto == tuic ]]; then
+          port_label="独立公网 UDP ${eff_port}"
+        else
+          port_label="独立公网 TCP ${eff_port}"
+        fi
       else
         eff_port="$XRAY_PORT"
         port_label="共用 TCP ${XRAY_PORT}"
       fi
-      remark_base="$(_node_remark_base "$id" "$proto" "$tr" "$sec" "$feat" "$sni" "${pub_port:-0}")"
+      remark_base="$(_node_remark_base "$id" "$proto" "$tr" "$sec" "$feat" "$sni" "${pub_port:-0}" "$engine")"
       feat_label=""
       [[ $feat != none ]] && feat_label=" | 特性: $feat"
       total_nodes=$((total_nodes + 1))
@@ -738,7 +993,51 @@ generate_user_exports() { # generate_user_exports <user_name> <ip_addr>
         [[ -z $primary_uri ]] && primary_uri="$u_ip" && primary_dom_uri="$u_dom"
         printf '%s\n' "$u_ip" >>"$tmp_raw_uris"
         echo
-        echo "# === [${id} · Hysteria2 · UDP $HY2_PORT 晚高峰抗丢包提速] ==="
+        echo "# === [${id} · Hysteria2 (hy2) · UDP $HY2_PORT 晚高峰抗丢包提速] ==="
+        echo "$u_ip"
+        if [[ $primary_addr != "$DOMAIN" ]]; then
+          printf '%s\n' "$u_dom" >>"$tmp_raw_uris"
+          echo "$u_dom"
+        fi
+        continue
+      fi
+
+      if [[ $proto == tuic ]]; then
+        [[ -n $u_pass ]] || continue
+        u_ip="$(build_node_uri "$primary_addr" "$eff_port" tuic quic tls none "$sni" "" "" "" "$u_name" "$u_uuid" "$u_pass" "" "" "$remark_base")"
+        u_dom="$(build_node_uri "$DOMAIN" "$eff_port" tuic quic tls none "$sni" "" "" "" "$u_name" "$u_uuid" "$u_pass" "" "" "${remark_base}-domain")"
+        [[ -z $primary_uri ]] && primary_uri="$u_ip" && primary_dom_uri="$u_dom"
+        printf '%s\n' "$u_ip" >>"$tmp_raw_uris"
+        echo
+        echo "# === [${id} · TUIC v5 (sing-box) · ${port_label}] SNI: ${sni} ==="
+        echo "$u_ip"
+        if [[ $primary_addr != "$DOMAIN" ]]; then
+          printf '%s\n' "$u_dom" >>"$tmp_raw_uris"
+          echo "$u_dom"
+        fi
+        continue
+      fi
+
+      if [[ $proto == anytls ]]; then
+        [[ -n $u_pass ]] || continue
+        u_dom="$(build_node_uri "$sni" "$eff_port" anytls tcp tls none "$sni" "" "" "" "$u_name" "$u_uuid" "$u_pass" "" "" "$remark_base")"
+        if [[ -z $primary_uri ]]; then primary_uri="$u_dom"; primary_dom_uri="$u_dom"; fi
+        printf '%s\n' "$u_dom" >>"$tmp_raw_uris"
+        echo
+        echo "# === [${id} · AnyTLS (sing-box) · ${port_label}] SNI: ${sni} ==="
+        echo "$u_dom"
+        continue
+      fi
+
+      if [[ $proto == shadowtls ]]; then
+        [[ -n $u_pass && -n $ss_key ]] || continue
+        steal_cnt=$((steal_cnt + 1))
+        u_ip="$(build_node_uri "$primary_addr" "$eff_port" shadowtls tcp steal none "$sni" "" "" "" "$u_name" "$u_uuid" "$u_pass" "" "" "$remark_base" "$ss_key")"
+        u_dom="$(build_node_uri "$DOMAIN" "$eff_port" shadowtls tcp steal none "$sni" "" "" "" "$u_name" "$u_uuid" "$u_pass" "" "" "${remark_base}-domain" "$ss_key")"
+        [[ -z $primary_uri ]] && primary_uri="$u_ip" && primary_dom_uri="$u_dom"
+        printf '%s\n' "$u_ip" >>"$tmp_raw_uris"
+        echo
+        echo "# === [${id} · ShadowTLS v3 + SS-2022 (sing-box) · ${port_label}] 借用大站 SNI: ${sni} ==="
         echo "$u_ip"
         if [[ $primary_addr != "$DOMAIN" ]]; then
           printf '%s\n' "$u_dom" >>"$tmp_raw_uris"

@@ -32,6 +32,8 @@ source "$HERE/lib/nginx.sh"
 source "$HERE/lib/xray.sh"
 # shellcheck source=lib/hy2.sh
 source "$HERE/lib/hy2.sh"
+# shellcheck source=lib/singbox.sh
+source "$HERE/lib/singbox.sh"
 # shellcheck source=lib/export.sh
 source "$HERE/lib/export.sh"
 # shellcheck source=lib/ops.sh
@@ -56,10 +58,10 @@ ${CLI_NAME}（${PROJECT_NAME} v${PROJECT_VERSION} 日常运维命令行）
   ${CLI_NAME} proto <list|enable|disable|pq> ...  快捷开关常用协议（hy2/xhttp/ws-vless/ws-vmess/trojan/grpc/pq）
   ${CLI_NAME} site [status|set <模式> [目标]]     查看或热切换伪装站模式（proxy/tool/custom/minimal）
   ${CLI_NAME} sub <on|off|rotate|url> [用户]      开关或轮换高熵路径静态聚合订阅
-  ${CLI_NAME} update [all|xray|hy2|geo] [--check] 安全热升级核心与 geo 规则库（含校验与失败自动回滚）
+  ${CLI_NAME} update [all|xray|hy2|singbox|geo] [--check] 安全热升级核心与 geo 规则库（含校验与失败自动回滚）
   ${CLI_NAME} backup [输出文件] [--encrypt]       全量归档备份全部节点、多用户与密钥（可选口令加密）
   ${CLI_NAME} restore <归档> [--force] [--apply]  恢复全量备份用于无缝换机（加 --apply 一键拉起服务）
-  ${CLI_NAME} log [xray|nginx|hy2] [-f]           查看最近 3 天请求/运行日志（-f 实时跟踪）
+  ${CLI_NAME} log [xray|nginx|hy2|singbox] [-f]   查看最近 3 天请求/运行日志（-f 实时跟踪）
   ${CLI_NAME} sni-test [参数...]                  在线运行 SNI-TLS-test_forked 优选 REALITY 域名
   ${CLI_NAME} optimize [参数...]                  在线运行 vps_optimize 初始化与 BBR 优化
   ${CLI_NAME} verify [--no-e2e]                   全链路健康、多协议与抗探测校验
@@ -87,9 +89,15 @@ _commit_nodes_change() {
   load_settings
   ensure_protocol_tokens
   install_cert_reload_hook
+  # 若新增了 AnyTLS 等专属本地 TLS 子域名且尚未覆盖在单套 ECC 证书 SAN 中，自动热补签合并
+  if ! cert_covers_all_domains; then
+    configure_nginx_http
+    issue_cert
+  fi
   apply_proxy_stack
   save_settings
   apply_hy2_service
+  apply_singbox_service
   ensure_firewall
   generate_all_client_exports
 }
@@ -100,24 +108,25 @@ cmd_status() {
     migrate_legacy_to_nodes
     sync_flags_from_nodes
   fi
-  local ip4 ip6 cc qdisc xver hver steal_cnt node_cnt u_cnt
+  local ip4 ip6 cc qdisc xver hver sver steal_cnt node_cnt u_cnt
   ip4="$(public_ipv4 || true)"
   ip6="$(public_ipv6 || true)"
   cc="$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null || echo unknown)"
   qdisc="$(cat /proc/sys/net/core/default_qdisc 2>/dev/null || echo unknown)"
   xver="$(xray_installed_version || true)"
   hver="$(hy2_installed_version || true)"
+  sver="$(singbox_installed_version || true)"
   node_cnt="$(nodes_count)"
   steal_cnt="$(nodes_steal_count)"
   u_cnt="$(users_count)"
 
   printf '  主域名         : %s%s\n' "${DOMAIN:-（未配置）}" "${CDN_DOMAIN:+  |  CDN 子域名: $CDN_DOMAIN}"
   printf '  公网 IPv4/IPv6 : %s / %s\n' "${ip4:-无}" "${ip6:-无}"
-  printf '  已启用节点数   : %s 个（外部大站 REALITY: %s 个）\n' "$node_cnt" "$steal_cnt"
+  printf '  已启用节点数   : %s 个（外部大站 REALITY/ShadowTLS: %s 个）\n' "$node_cnt" "$steal_cnt"
   printf '  协议栈摘要     : %s\n' "$(format_protocol_summary)"
   printf '  伪装站模式     : %s%s\n' "$SITE_MODE" "$( [[ $SITE_MODE == proxy ]] && echo " → $SITE_PROXY_URL" || true )"
   printf '  多用户 / 订阅  : %s 位用户 | 静态订阅：%s\n' "$u_cnt" "$( (( ENABLE_SUB )) && echo "开启" || echo "关闭" )"
-  printf '  核心版本       : Xray %s | Hysteria2 %s\n' "${xver:-未装}" "${hver:-未装}"
+  printf '  核心版本       : Xray %s | Hysteria2 %s | sing-box %s\n' "${xver:-未装}" "${hver:-未装}" "${sver:-未装}"
   printf '  拥塞控制/队列  : %s / %s\n' "$cc" "$qdisc"
 
   if [[ -n $DOMAIN && -s $CERT_FULLCHAIN ]]; then
@@ -135,7 +144,7 @@ cmd_status() {
 
   printf '\n  %s\n' "核心服务状态："
   local svc st en
-  for svc in nginx xray hysteria-server cron chrony; do
+  for svc in nginx xray hysteria-server sing-box cron chrony; do
     if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1 || systemctl is-active --quiet "$svc" 2>/dev/null; then
       st="$(systemctl is-active "$svc" 2>/dev/null || echo inactive)"
       en="$(systemctl is-enabled "$svc" 2>/dev/null || echo disabled)"
@@ -144,10 +153,17 @@ cmd_status() {
   done
 
   printf '\n  %s\n' "关键端口监听："
-  local p procs has_hy2=0 has_int_http=0
+  local p procs has_hy2=0 has_int_http=0 has_sb_bridge=0 has_nopp=0
   if nodes_has_hy2 || (( ENABLE_HY2 )); then has_hy2=1; has_int_http=1; fi
   if nodes_has_standalone_tls_fallback; then has_int_http=1; fi
-  for p in 80 "$XRAY_PORT" "$NGINX_PORT" $( (( has_int_http )) && echo "$NGINX_INTERNAL_HTTP_PORT" ) $(list_expected_xray_ports); do
+  if nodes_has_singbox_shared_443; then has_sb_bridge=1; fi
+  if nodes_has_singbox_reality_self; then has_nopp=1; fi
+  for p in 80 "$XRAY_PORT" "$NGINX_PORT" \
+    $( (( has_nopp )) && echo "$NGINX_NOPP_PORT" ) \
+    $( (( has_int_http )) && echo "$NGINX_INTERNAL_HTTP_PORT" ) \
+    $( (( has_sb_bridge )) && echo "$NGINX_SB_BRIDGE_PORT" ) \
+    $(list_expected_xray_ports) \
+    $(nodes_list_singbox_loopback_ports); do
     procs="$(listener_procs "$p" | tr '\n' ',' | sed 's/,$//')"
     printf '    TCP %-6s → %s\n' "$p" "${procs:-（未监听）}"
   done
@@ -161,6 +177,12 @@ cmd_status() {
     uprocs="$({ ss -Hlunp "sport = :$HY2_PORT" 2>/dev/null || true; } | grep -oE 'users:\(\("[^"]+"' | cut -d'"' -f2 | sort -u | tr '\n' ',' | sed 's/,$//' || true)"
     printf '    UDP %-6s → %s\n' "$HY2_PORT" "${uprocs:-（未监听）}"
   fi
+  for p in $(nodes_list_standalone_udp_ports); do
+    [[ -n $p ]] || continue
+    local suprocs
+    suprocs="$({ ss -Hlunp "sport = :$p" 2>/dev/null || true; } | grep -oE 'users:\(\("[^"]+"' | cut -d'"' -f2 | sort -u | tr '\n' ',' | sed 's/,$//' || true)"
+    printf '    独立UDP %-4s → %s\n' "$p" "${suprocs:-（未监听）}"
+  done
 }
 
 cmd_node() {
@@ -194,7 +216,7 @@ cmd_node() {
         fi
       else
         local -a pos=()
-        local want_standalone=0 custom_port='' arg
+        local want_standalone=0 custom_port='' req_engine='' arg
         while (($#)); do
           arg=$1
           case $arg in
@@ -206,27 +228,44 @@ cmd_node() {
               want_standalone=1
               custom_port="$1"
               ;;
-            -*) die "未知参数：$arg（可选：--standalone / --port <端口号>）" ;;
+            --engine=*) req_engine="${arg#--engine=}" ;;
+            --engine)
+              shift
+              (($#)) || die "--engine 需要指定引擎（xray / sing-box / hy2）"
+              req_engine="$1"
+              ;;
+            -*) die "未知参数：$arg（可选：--standalone / --port <端口> / --engine <xray|sing-box>）" ;;
             *) pos+=("$arg") ;;
           esac
           shift
         done
         if ((${#pos[@]} < 4 || ${#pos[@]} > 5)); then
-          die "用法：${CLI_NAME} node add  或  ${CLI_NAME} node add <vless|vmess|trojan|hysteria2> <tcp|xhttp|ws|grpc|quic> <reality-self|reality-steal|tls> <none|vision|vlessenc|mldsa65|vision+vlessenc|vision+mldsa65> [SNI] [--standalone | --port <端口>]"
+          die "用法：${CLI_NAME} node add  或  ${CLI_NAME} node add <vless|vmess|trojan|hysteria2|anytls|tuic|shadowtls> <tcp|xhttp|ws|grpc|quic> <reality-self|reality-steal|steal|tls> <none|vision|vlessenc|mldsa65|...> [SNI] [--standalone|--port <端口>] [--engine xray|sing-box]"
         fi
         local proto="${pos[0],,}" tr="${pos[1],,}" sec="${pos[2],,}" feat="${pos[3],,}" sni="${pos[4]:-}"
         sni="${sni,,}"
+        local engine
+        engine="$(infer_node_engine "$proto" "$req_engine")"
         if [[ $proto == hysteria2 ]] && (( want_standalone )); then
           die "Hysteria2 固定监听 UDP ${HY2_PORT}，无需 --standalone / --port 参数"
         fi
-        if [[ $sec == reality-steal ]]; then
-          [[ -n $sni ]] || die "reality-steal 必须提供外部大站 SNI（第 5 个参数）"
+        if [[ $sec == reality-steal || $proto == shadowtls ]]; then
+          [[ -n $sni ]] || die "${proto}/${sec} 必须提供外部大站 SNI（第 5 个参数）"
+          check_domain "$sni" || exit 1
+        elif [[ -n $sni ]]; then
           check_domain "$sni" || exit 1
         fi
         local v_rc=0 pub_port=0
-        validate_node_combo "$proto" "$tr" "$sec" "$feat" "$sni" || v_rc=$?
+        validate_node_combo "$proto" "$tr" "$sec" "$feat" "$sni" "$engine" || v_rc=$?
         if (( v_rc == 1 )); then
           exit 1
+        elif [[ $proto == tuic ]]; then
+          if [[ -n $custom_port ]]; then
+            validate_standalone_udp_port "$custom_port" || exit 1
+            pub_port="$custom_port"
+          else
+            pub_port="$(allocate_standalone_udp_port)"
+          fi
         elif (( v_rc == 2 )); then
           if (( want_standalone )); then
             if [[ -n $custom_port ]]; then
@@ -250,12 +289,14 @@ cmd_node() {
         fi
         snapshot_before_change "node-add-${proto}-${tr}"
         local new_id
-        new_id="$(append_node_record "$proto" "$tr" "$sec" "$feat" "$sni" "$pub_port" "" "" "" "" "$pub_port")"
+        new_id="$(append_node_record "$proto" "$tr" "$sec" "$feat" "$sni" "$pub_port" "" "" "" "" "$pub_port" "$engine")"
         _commit_nodes_change
-        if (( pub_port > 0 )); then
-          ok "已以独立公网端口模式添加节点 [$new_id]（${proto}+${tr}+${sec}+${feat}，公网 TCP:${pub_port}）并热生效"
+        if [[ $proto == tuic ]]; then
+          ok "已添加 TUIC v5 (${engine}) 节点 [$new_id]（公网 UDP:${pub_port}）并热生效"
+        elif (( pub_port > 0 )); then
+          ok "已以独立公网端口模式添加节点 [$new_id]（${engine}: ${proto}+${tr}+${sec}+${feat}，公网 TCP:${pub_port}）并热生效"
         else
-          ok "已添加节点 [$new_id]（${proto}+${tr}+${sec}+${feat}）并热生效"
+          ok "已添加节点 [$new_id]（${engine}: ${proto}+${tr}+${sec}+${feat}）并热生效"
         fi
         print_nodes_table
       fi
@@ -366,15 +407,22 @@ cmd_user() {
       check_name "$name" || exit 1
       if user_exists "$name"; then die "用户 “$name” 已存在"; fi
       local nu nsid npass
-      nu="$("$XRAY_BIN" uuid)"
+      if [[ -x $XRAY_BIN ]]; then
+        nu="$("$XRAY_BIN" uuid)"
+      elif [[ -x $SINGBOX_BIN ]]; then
+        nu="$("$SINGBOX_BIN" generate uuid)"
+      else
+        nu="$(cat /proc/sys/kernel/random/uuid)"
+      fi
       nsid="$(openssl rand -hex 4)"
       npass="$(gen_random_token 12)"
       snapshot_before_change "user-add-$name"
       add_user_record "$name" "$nu" "$nsid" "$npass"
       apply_proxy_stack
       apply_hy2_service
+      apply_singbox_service
       generate_all_client_exports
-      ok "已新增用户 “$name” 并同步更新全部已启用协议与订阅"
+      ok "已新增用户 “$name” 并同步更新 Xray / Hysteria2 / sing-box 与订阅"
       print_client_summary "$name"
       ;;
     del | rm | remove)
@@ -386,8 +434,9 @@ cmd_user() {
       remove_user_record "$name"
       apply_proxy_stack
       apply_hy2_service
+      apply_singbox_service
       generate_all_client_exports
-      ok "已吊销并删除用户 “$name”，全部服务与订阅已热更新"
+      ok "已吊销并删除用户 “$name”，全部引擎与订阅已热更新"
       ;;
     *)
       die "未知 user 子命令：$sub（可选：list / add / del）"
@@ -657,8 +706,8 @@ cmd_log() {
   for arg in "$@"; do
     case $arg in
       -f | --follow) follow=1 ;;
-      xray | nginx | hy2 | hysteria) target=$arg ;;
-      *) die "未知 log 参数：$arg（用法：${CLI_NAME} log [xray|nginx|hy2] [-f]）" ;;
+      xray | nginx | hy2 | hysteria | singbox | sing-box) target=$arg ;;
+      *) die "未知 log 参数：$arg（用法：${CLI_NAME} log [xray|nginx|hy2|singbox] [-f]）" ;;
     esac
   done
   case $target in
@@ -674,6 +723,9 @@ cmd_log() {
       ;;
     hy2 | hysteria)
       if (( follow )); then journalctl -u hysteria-server -n 50 -f --no-pager; else journalctl -u hysteria-server -n 50 --no-pager; fi
+      ;;
+    singbox | sing-box)
+      if (( follow )); then journalctl -u sing-box -n 50 -f --no-pager; else journalctl -u sing-box -n 50 --no-pager; fi
       ;;
     *)
       if (( follow )); then journalctl -u xray -n 50 -f --no-pager; else journalctl -u xray -n 50 --no-pager; fi

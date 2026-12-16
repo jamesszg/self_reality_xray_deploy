@@ -239,6 +239,7 @@ validate_settings() {
   check_fingerprint "$XRAY_FINGERPRINT" || ok=0
   check_version "$XRAY_VERSION" || ok=0
   check_version "$HY2_VERSION" || ok=0
+  check_version "$SINGBOX_VERSION" || ok=0
   check_days "$CERT_RENEW_WINDOW_DAYS" || ok=0
   check_name "$XRAY_USER" || ok=0
   check_nonneg_int "$MAX_TIME_DIFF" || ok=0
@@ -278,7 +279,7 @@ validate_settings() {
 format_protocol_summary() {
   if [[ -s ${NODES_FILE:-} ]] && command -v jq >/dev/null 2>&1; then
     local summary
-    summary="$(jq -r '[.nodes[] | select(.enabled != false) | (.proto + "+" + .transport + "+" + .security + (if (.feature // "none") != "none" then "(" + .feature + ")" else "" end) + (if (.public_port // 0) > 0 then "[:" + (.public_port|tostring) + "]" else "" end))] | join(" | ")' "$NODES_FILE" 2>/dev/null || true)"
+    summary="$(jq -r '[.nodes[] | select(.enabled != false) | (.proto + "+" + .transport + "+" + .security + (if (.feature // "none") != "none" then "(" + .feature + ")" else "" end) + (if .proto == "tuic" then "[UDP:" + ((.public_port // 0)|tostring) + "]" elif (.public_port // 0) > 0 then "[:" + (.public_port|tostring) + "]" else "" end))] | join(" | ")' "$NODES_FILE" 2>/dev/null || true)"
     if [[ -n $summary ]]; then
       printf '%s' "$summary"
       return 0
