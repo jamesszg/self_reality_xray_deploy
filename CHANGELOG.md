@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.1.1 (2026-12-20)
+
+完善 AnyTLS 节点全端 IP + 域名双版本导出与 `sing-box` 协议二维码支持。
+
+### 优化与修复
+- **AnyTLS 导出同时携带 IP 版与域名版（`lib/export.sh`）**：
+  - URI / Base64（`links.txt` / `links.b64` / `srd show`）：对 AnyTLS 同步导出直连 IP 主链接（`anytls://<pass>@<IP>:<端口>/?sni=<AnyTLS域名>&insecure=0`）与 `-domain` 域名对照链接（仅在公网 IPv4 存在且与 SNI 不同时双出）；
+  - Clash Verge / Mihomo YAML：将 IP 版放入 `Auto` 自动测速组与 `Proxy` 列表，同时保留 `-domain` 版供 `Proxy` 手动切换；
+  - sing-box JSON：与 REALITY / Hysteria2 / TUIC / ShadowTLS 对齐，`server` 优先填写公网 IP 并保留 `tls.server_name` 为 AnyTLS 域名（无公网 IP 时回退到 SNI 域名）。
+- **补全 `srd qr` 对 `sing-box` 协议链接支持（`lib/export.sh`）**：修复 `print_qr_codes` 正则漏匹配 `anytls://`、`tuic://` 与 `ss://` 的问题，`srd qr anytls` / `srd qr all` 可正常渲染全部核心二维码。
+- **E2E 验证链路对齐（`verify.sh`）**：AnyTLS 自检优先经公网 IP（不可达时自动回退回环 `127.0.0.1`）实测连接，与客户端实际直连逻辑一致。
+
 ## v2.1.0 (2026-12-16)
 
 新增分享链接/订阅节点统一别名头（`NODE_NAME_PREFIX`）交互配置与热修改命令。

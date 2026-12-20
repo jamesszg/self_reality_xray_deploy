@@ -419,6 +419,8 @@ write_clash_mihomo_yaml() { # <输出文件> <ip_addr> <u_name> <u_uuid> <u_sid>
   local -a all_names=() primary_names=()
 
   local id engine proto tr sec feat sni port pub_port eff_port path pbk sid ss_key eff_sid remark_base
+  local at_entry at_srv at_name at_prim
+  local -a at_targets=()
   {
     while IFS=$'\x1f' read -r id engine proto tr sec feat sni port pub_port path pbk sid ss_key; do
       [[ -n $id ]] || continue
@@ -478,12 +480,21 @@ EOF
 
       if [[ $proto == anytls ]]; then
         [[ -n $u_pass ]] || continue
-        all_names+=("$remark_base")
-        primary_names+=("$remark_base")
-        cat <<EOF
-  - name: "${remark_base}"
+        at_targets=()
+        if [[ -n $ip_addr && $ip_addr != "$sni" ]]; then
+          at_targets+=("${ip_addr}|${remark_base}|1")
+          at_targets+=("${sni}|${remark_base}-domain|0")
+        else
+          at_targets+=("${sni}|${remark_base}|1")
+        fi
+        for at_entry in "${at_targets[@]}"; do
+          IFS='|' read -r at_srv at_name at_prim <<<"$at_entry"
+          all_names+=("$at_name")
+          (( at_prim )) && primary_names+=("$at_name")
+          cat <<EOF
+  - name: "${at_name}"
     type: anytls
-    server: ${sni}
+    server: ${at_srv}
     port: ${eff_port}
     password: "${u_pass}"
     client-fingerprint: ${XRAY_FINGERPRINT}
@@ -495,6 +506,7 @@ EOF
     skip-cert-verify: false
 
 EOF
+        done
         continue
       fi
 
@@ -835,7 +847,7 @@ write_singbox_json() { # <输出文件> <primary_addr> <u_name> <u_uuid> <u_sid>
             outbounds: [{
               type: "anytls",
               tag: $tag,
-              server: $nsni,
+              server: (if $server != "" and $server != $domain then $server else $nsni end),
               server_port: $eport,
               password: $pass,
               tls: { enabled: true, server_name: $nsni, utls: { enabled: true, fingerprint: $fp } }
@@ -969,6 +981,8 @@ generate_user_exports() { # generate_user_exports <user_name> <ip_addr>
 
   local primary_uri='' primary_dom_uri='' steal_cnt=0 total_nodes=0 first_xray_json=''
   local id engine proto tr sec feat sni port pub_port eff_port path pbk sid ss_key eff_sid remark_base
+  local at_entry at_srv at_name at_prim
+  local -a at_targets=()
   local u_ip u_dom slug x_file feat_label port_label
 
   {
@@ -1030,12 +1044,22 @@ generate_user_exports() { # generate_user_exports <user_name> <ip_addr>
 
       if [[ $proto == anytls ]]; then
         [[ -n $u_pass ]] || continue
-        u_dom="$(build_node_uri "$sni" "$eff_port" anytls tcp tls none "$sni" "" "" "" "$u_name" "$u_uuid" "$u_pass" "" "" "$remark_base")"
-        if [[ -z $primary_uri ]]; then primary_uri="$u_dom"; primary_dom_uri="$u_dom"; fi
-        printf '%s\n' "$u_dom" >>"$tmp_raw_uris"
+        local anytls_srv="${ip_addr:-$sni}"
+        u_ip="$(build_node_uri "$anytls_srv" "$eff_port" anytls tcp tls none "$sni" "" "" "" "$u_name" "$u_uuid" "$u_pass" "" "" "$remark_base")"
+        if [[ $anytls_srv != "$sni" ]]; then
+          u_dom="$(build_node_uri "$sni" "$eff_port" anytls tcp tls none "$sni" "" "" "" "$u_name" "$u_uuid" "$u_pass" "" "" "${remark_base}-domain")"
+        else
+          u_dom="$u_ip"
+        fi
+        if [[ -z $primary_uri ]]; then primary_uri="$u_ip"; primary_dom_uri="$u_dom"; fi
+        printf '%s\n' "$u_ip" >>"$tmp_raw_uris"
         echo
         echo "# === [${id} · AnyTLS (sing-box) · ${port_label}] SNI: ${sni} ==="
-        echo "$u_dom"
+        echo "$u_ip"
+        if [[ $anytls_srv != "$sni" ]]; then
+          printf '%s\n' "$u_dom" >>"$tmp_raw_uris"
+          echo "$u_dom"
+        fi
         continue
       fi
 
@@ -1248,7 +1272,7 @@ print_qr_codes() { # print_qr_codes [ip|domain|all|<关键词>] [user=default]
   fi
 
   local -a uris=()
-  mapfile -t uris < <(grep -E '^(vless|vmess|trojan|hysteria2)://' "$out_dir/links.txt" || true)
+  mapfile -t uris < <(grep -E '^(vless|vmess|trojan|hysteria2|anytls|tuic|ss)://' "$out_dir/links.txt" || true)
   ((${#uris[@]} > 0)) || die "未找到可用的节点链接"
 
   case $mode in

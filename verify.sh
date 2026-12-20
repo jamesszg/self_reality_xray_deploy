@@ -512,8 +512,6 @@ check_e2e() {
       if [[ $proto == tuic ]]; then
         srv='127.0.0.1'
         [[ $XRAY_LISTEN != 0.0.0.0 && $XRAY_LISTEN != :: ]] && srv="$XRAY_LISTEN"
-      elif [[ $proto == anytls ]]; then
-        srv='127.0.0.1'
       else
         srv="$address"
         if (( ${pub_port:-0} > 0 )) && ! timeout 3 bash -c "exec 3<>/dev/tcp/$srv/$eff_port" 2>/dev/null; then
