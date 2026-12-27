@@ -107,29 +107,25 @@ render_xray_node_client_json() {
     --argjson socks "$socks" --argjson http "$http" '
     ($security == "reality-self" or $security == "reality-steal") as $is_reality |
     (
-      if $proto == "vless" then {
-        vnext: [{
+      if $proto == "vless" then (
+        {
           address: $server,
           port: $port,
-          users: [(
-            { id: $uuid, encryption: $enc }
-            + (if ($feature | test("vision")) then { flow: "xtls-rprx-vision" } else {} end)
-          )]
-        }]
-      }
+          id: $uuid,
+          encryption: $enc
+        }
+        + (if ($feature | test("vision")) then { flow: "xtls-rprx-vision" } else {} end)
+      )
       elif $proto == "vmess" then {
-        vnext: [{
-          address: $server,
-          port: $port,
-          users: [{ id: $uuid, security: "auto" }]
-        }]
+        address: $server,
+        port: $port,
+        id: $uuid,
+        security: "auto"
       }
       else {
-        servers: [{
-          address: $server,
-          port: $port,
-          password: $pass
-        }]
+        address: $server,
+        port: $port,
+        password: $pass
       }
       end
     ) as $out_settings |

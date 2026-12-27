@@ -1,5 +1,20 @@
 # Changelog
 
+## v2.1.2 (2026-12-27)
+
+兼容 **Xray-core `v26.12.22+`** Outbound 扁平化配置，并新增 **`srd` 从 GitHub 一键覆盖自更新能力**。
+
+### 修复
+- **适配 Xray-core `v26.12.22+` 客户端 Outbound Schema（`lib/export.sh`）**：
+  - 上游 Xray `v26.12.22`（PR `#7505` / `#7599`）移除了 Outbound 中的旧版 `settings.vnext`（VLESS / VMess）与 `settings.servers`（Trojan）嵌套数组格式；
+  - 将 `render_xray_node_client_json` 改为扁平化 `settings`（直接写入 `address`、`port`、`id`、`encryption` / `security`、`flow` / `password`），同时兼容 `25.x`~`26.11.9` 与 `26.12.22+`，一并恢复 `detect_client_auth_field` 检测与 `verify.sh` 全部 Xray E2E 自检。
+
+### 新增
+- **`srd` 自更新命令（`srd self-update` / `srd update self` / `srd update`，`lib/ops.sh`、`srd.sh`）**：
+  - 支持直接从 GitHub（优先匹配最新版本标签/Release，API 受限时自动回退 `main/config.sh`；也支持 `--main` / `--ref <版本>`）拉取 `self_reality_xray_deploy.run`；
+  - 下载后强制执行体积、`bash -n` 语法与内嵌 `PAYLOAD_SHA256` 校验，变更前自动快照状态，并通过 `exec` 覆盖安装到当前安装目录并幂等重部署（保留现有域名、节点、多用户与凭据；加 `--no-apply` 可仅刷新脚本不重跑部署，`--check` 仅检查版本）；
+  - `srd update` / `srd update --check`（未指定单核心或 `--cores-only` 时）同步纳入 `srd` 工程自身版本检查与一键覆盖升级提示。
+
 ## v2.1.1 (2026-12-20)
 
 完善 AnyTLS 节点全端 IP + 域名双版本导出与 `sing-box` 协议二维码支持。

@@ -7,8 +7,10 @@
 #   3. 内置默认值（不含任何写死的个人域名或密钥）
 
 readonly PROJECT_NAME="self_reality_xray_deploy"
-readonly PROJECT_VERSION="2.1.1"
+readonly PROJECT_VERSION="2.1.2"
 readonly BUNDLE_NAME="self_reality_xray_deploy.run"
+readonly SELF_REPO="jamesszg/self_reality_xray_deploy"
+readonly SELF_BUNDLE_PATH="${SELF_BUNDLE_PATH:-/root/self_reality_xray_deploy.run}"
 readonly CLI_NAME="srd"
 readonly CLI_BIN="/usr/local/bin/srd"
 readonly CLI_ALIAS_BIN="/usr/local/bin/rd"

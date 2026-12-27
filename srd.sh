@@ -59,7 +59,10 @@ ${CLI_NAME}（${PROJECT_NAME} v${PROJECT_VERSION} 日常运维命令行）
   ${CLI_NAME} site [status|set <模式> [目标]]     查看或热切换伪装站模式（proxy/tool/custom/minimal）
   ${CLI_NAME} sub <on|off|rotate|url> [用户]      开关或轮换高熵路径静态聚合订阅
   ${CLI_NAME} prefix [新前缀|none]                查看、设置或清空全部节点分享链接统一别名头
-  ${CLI_NAME} update [all|xray|hy2|singbox|geo] [--check] 安全热升级核心与 geo 规则库（含校验与失败自动回滚）
+  ${CLI_NAME} update [self|all|xray|hy2|singbox|geo] [--check] [--yes]
+                                                  检查或安全升级脚本工程、核心与 geo 规则库
+  ${CLI_NAME} self-update [--check] [--force] [--main] [--no-apply]
+                                                  直接从 GitHub 拉取最新版一键脚本并覆盖安装
   ${CLI_NAME} backup [输出文件] [--encrypt]       全量归档备份全部节点、多用户与密钥（可选口令加密）
   ${CLI_NAME} restore <归档> [--force] [--apply]  恢复全量备份用于无缝换机（加 --apply 一键拉起服务）
   ${CLI_NAME} log [xray|nginx|hy2|singbox] [-f]   查看最近 3 天请求/运行日志（-f 实时跟踪）
@@ -776,6 +779,7 @@ main() {
     sub | subscription) cmd_sub "$@" ;;
     prefix | alias) cmd_prefix "$@" ;;
     update | upgrade) cmd_update "$@" ;;
+    self-update | selfupdate | upgrade-self) cmd_self_update "$@" ;;
     backup) cmd_backup "$@" ;;
     restore) cmd_restore "$@" ;;
     log | logs) cmd_log "$@" ;;

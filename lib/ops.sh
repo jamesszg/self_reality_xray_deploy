@@ -76,25 +76,219 @@ _restore_prev_singbox() {
   fi
 }
 
-cmd_update() {
+SELF_TARGET_REF=''
+SELF_TARGET_VER=''
+
+_version_is_newer() { # _version_is_newer <have> <want>
+  local have="${1#v}" want="${2#v}"
+  [[ -n $have && -n $want && $have != "$want" ]] || return 1
+  [[ "$(printf '%s\n%s\n' "$have" "$want" | sort -V | tail -n 1)" == "$want" ]]
+}
+
+# 解析 GitHub 最新版本标签（releases/latest → tags 最高版本 → raw main/config.sh）
+_resolve_self_update_ref() { # _resolve_self_update_ref [explicit_ref]
+  local req="${1:-}" ver='' tag='' tags_json=''
+  SELF_TARGET_REF=''
+  SELF_TARGET_VER=''
+
+  if [[ -n $req ]]; then
+    SELF_TARGET_REF="$req"
+    ver="$(curl -fsSL --connect-timeout 10 --max-time 25 \
+      "https://raw.githubusercontent.com/${SELF_REPO}/${req}/config.sh" 2>/dev/null \
+      | sed -nE 's/^readonly PROJECT_VERSION="([^"]+)"$/\1/p' | head -n 1 || true)"
+    SELF_TARGET_VER="${ver:-${req#v}}"
+    return 0
+  fi
+
+  if command -v jq >/dev/null 2>&1; then
+    tag="$(curl -fsSL --connect-timeout 8 --max-time 20 -H 'Accept: application/vnd.github+json' \
+      "https://api.github.com/repos/${SELF_REPO}/releases/latest" 2>/dev/null \
+      | jq -r '.tag_name // empty' 2>/dev/null || true)"
+    if [[ -z $tag ]]; then
+      tags_json="$(curl -fsSL --connect-timeout 8 --max-time 20 -H 'Accept: application/vnd.github+json' \
+        "https://api.github.com/repos/${SELF_REPO}/tags?per_page=30" 2>/dev/null || true)"
+      if [[ -n $tags_json ]]; then
+        tag="$(jq -r '.[].name // empty' <<<"$tags_json" 2>/dev/null \
+          | grep -E '^v[0-9]+\.[0-9]+(\.[0-9]+)?([-.][0-9A-Za-z.]+)?$' \
+          | sort -V | tail -n 1 || true)"
+      fi
+    fi
+  fi
+
+  if [[ -n $tag ]]; then
+    SELF_TARGET_REF="$tag"
+    SELF_TARGET_VER="${tag#v}"
+    return 0
+  fi
+
+  ver="$(curl -fsSL --connect-timeout 10 --max-time 25 \
+    "https://raw.githubusercontent.com/${SELF_REPO}/main/config.sh" 2>/dev/null \
+    | sed -nE 's/^readonly PROJECT_VERSION="([^"]+)"$/\1/p' | head -n 1 || true)"
+  if [[ -n $ver ]]; then
+    SELF_TARGET_REF="main"
+    SELF_TARGET_VER="$ver"
+    return 0
+  fi
+  return 1
+}
+
+_download_and_verify_self_bundle() { # _download_and_verify_self_bundle <ref> <dest>
+  local ref=$1 dest=$2
+  local url="https://raw.githubusercontent.com/${SELF_REPO}/${ref}/dist/${BUNDLE_NAME}"
+  local tmp="${WORK_DIR:-/tmp}/self-update-bundle.$$.run"
+
+  log "正在从 GitHub 下载安装包（${ref}）：$url"
+  if ! curl -fsSL --connect-timeout 15 --max-time 300 --retry 3 --retry-delay 2 -o "$tmp" "$url"; then
+    rm -f "$tmp"
+    die "从 GitHub 下载安装包失败：$url"
+  fi
+  local sz
+  sz="$(wc -c <"$tmp" 2>/dev/null || echo 0)"
+  if (( sz < 50000 )) || ! head -n 1 "$tmp" | grep -qE '^#!.*(bash|sh)$'; then
+    rm -f "$tmp"
+    die "下载的安装包无效（大小 ${sz} 字节，请确认分支/标签 ${ref} 下存在 dist/${BUNDLE_NAME}）"
+  fi
+  bash -n "$tmp" || { rm -f "$tmp"; die "下载的安装脚本语法校验失败"; }
+
+  local expected actual
+  expected="$(sed -nE "s/^PAYLOAD_SHA256='([0-9a-fA-F]{64})'.*/\1/p" "$tmp" | head -n 1 || true)"
+  [[ $expected =~ ^[0-9a-fA-F]{64}$ ]] || { rm -f "$tmp"; die "安装包缺少内置 PAYLOAD_SHA256 校验值"; }
+  actual="$(awk 'f && $0 == "__PAYLOAD__" { f=0 } f { print } !f && /^base64 / && index($0, "__PAYLOAD__") > 0 { f=1 }' "$tmp" \
+    | base64 -d -i 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  if [[ ${actual,,} != "${expected,,}" ]]; then
+    rm -f "$tmp"
+    die "安装包载荷 SHA-256 校验不一致（期望 $expected，实际 ${actual:-空}）"
+  fi
+  ok "安装包语法与内嵌载荷 SHA-256 校验通过（${sz} 字节）"
+
+  install -d -m 755 "$(dirname "$dest")"
+  atomic_install 755 root:root "$tmp" "$dest"
+  rm -f "$tmp"
+}
+
+cmd_self_update() {
   need_root
-  local target='all' check_only=0 force=0 arg
-  for arg in "$@"; do
+  local check_only=0 force=0 no_apply=0 ask_mode=0 req_ref='' arg
+  while (($#)); do
+    arg=$1
     case $arg in
       --check) check_only=1 ;;
-      --force) force=1 ;;
-      all | xray | hy2 | hysteria | singbox | sing-box | geo) target=$arg ;;
-      *) die "未知 update 参数：$arg（用法：${CLI_NAME} update [all|xray|hy2|singbox|geo] [--check] [--force]）" ;;
+      --force | -f) force=1 ;;
+      --main) req_ref='main' ;;
+      --ref=*) req_ref="${arg#--ref=}" ;;
+      --ref)
+        shift
+        (($#)) || die "--ref 需要指定分支或版本标签（如 main 或 v${PROJECT_VERSION}）"
+        req_ref=$1
+        ;;
+      --no-apply | --extract-only) no_apply=1 ;;
+      --ask) ask_mode=1 ;;
+      --yes | -y) ;;
+      *) die "未知 self-update 参数：$arg（用法：${CLI_NAME} self-update [--check] [--force] [--main|--ref <版本>] [--no-apply] [--ask]）" ;;
     esac
+    shift
   done
+
+  if ! _resolve_self_update_ref "$req_ref"; then
+    die "无法从 GitHub 查询 ${SELF_REPO} 的版本信息，请检查网络连通性"
+  fi
+
+  local want_label="${SELF_TARGET_VER:-$SELF_TARGET_REF}"
+  if (( check_only )); then
+    section "脚本工程版本检查（${PROJECT_NAME}）"
+    printf '  当前安装   : v%s（目录：%s）\n' "$PROJECT_VERSION" "$HERE"
+    printf '  GitHub最新 : v%s（源：%s）\n' "$want_label" "$SELF_TARGET_REF"
+    if _version_is_newer "$PROJECT_VERSION" "$SELF_TARGET_VER"; then
+      ok "发现新版本 v${SELF_TARGET_VER}，可执行 “${CLI_NAME} self-update” 直接从 GitHub 覆盖安装"
+    else
+      ok "${PROJECT_NAME} 当前已是最新（v${PROJECT_VERSION}）"
+    fi
+    return 0
+  fi
+
+  if (( ! force )) && [[ -z $req_ref ]] && ! _version_is_newer "$PROJECT_VERSION" "$SELF_TARGET_VER"; then
+    ok "${PROJECT_NAME} 当前已是最新（v${PROJECT_VERSION}，GitHub：v${want_label}）；如需强制重新拉取覆盖，请加 --force"
+    return 0
+  fi
+
+  section "从 GitHub 覆盖更新 ${PROJECT_NAME}（v${PROJECT_VERSION} → ${SELF_TARGET_REF}${SELF_TARGET_VER:+ / v$SELF_TARGET_VER}）"
+  if [[ -s ${CRED_FILE:-} || -s ${NODES_FILE:-} ]]; then
+    snapshot_before_change "self-update-${SELF_TARGET_VER:-custom}"
+  fi
+  _download_and_verify_self_bundle "$SELF_TARGET_REF" "$SELF_BUNDLE_PATH"
+
+  if (( no_apply )); then
+    local awk_prog='f && $0 == "__PAYLOAD__" { f=0 } f { print } !f && /^base64 / && index($0, "__PAYLOAD__") > 0 { f=1 }'
+    log "仅覆盖脚本目录 $HERE（不重跑部署，配置与现有服务保持不变）"
+    exec bash -c '
+      set -eu
+      bundle=$1 install_dir=$2 cli_bin=$3 cli_alias=$4 work_dir=$5 awk_prog=$6
+      tmp_tgz="$work_dir/self-apply.tgz"
+      awk "$awk_prog" "$bundle" | base64 -d -i >"$tmp_tgz"
+      mkdir -p "$install_dir"
+      tar -xzf "$tmp_tgz" -C "$install_dir" --no-same-owner
+      chmod 755 "$install_dir/srd.sh"
+      ln -sfn "$install_dir/srd.sh" "$cli_bin"
+      ln -sfn "$install_dir/srd.sh" "$cli_alias"
+      rm -rf "$work_dir"
+      printf "\033[32m[完成]\033[0m 已覆盖更新 %s 与命令 %s（如需按新脚本重部署请运行：srd deploy --yes）\n" "$install_dir" "$cli_bin"
+    ' _ "$SELF_BUNDLE_PATH" "$HERE" "$CLI_BIN" "$CLI_ALIAS_BIN" "$WORK_DIR" "$awk_prog"
+  fi
+
+  local -a run_args=()
+  if (( ask_mode )); then
+    run_args=(--ask)
+  elif [[ -s $SETTINGS_FILE && -n ${DOMAIN:-} ]]; then
+    run_args=(--yes)
+  fi
+
+  log "即将覆盖安装到 ${HERE} 并执行幂等升级部署（保留现有域名、节点、多用户与凭据）..."
+  [[ -n ${WORK_DIR:-} ]] && rm -rf "$WORK_DIR"
+  exec env INSTALL_DIR="$HERE" bash "$SELF_BUNDLE_PATH" ${run_args[@]+"${run_args[@]}"}
+}
+
+cmd_update() {
+  need_root
+  local target='all' check_only=0 force=0 assume_yes=0 cores_only=0 arg
+  local -a self_args=()
+  while (($#)); do
+    arg=$1
+    case $arg in
+      --check) check_only=1; self_args+=(--check) ;;
+      --force | -f) force=1; self_args+=(--force) ;;
+      --yes | -y) assume_yes=1; self_args+=(--yes) ;;
+      --cores-only) cores_only=1 ;;
+      --main | --no-apply | --extract-only | --ask) target=self; self_args+=("$arg") ;;
+      --ref=*) target=self; self_args+=("$arg") ;;
+      --ref)
+        shift
+        (($#)) || die "--ref 需要指定分支或版本标签"
+        target=self
+        self_args+=(--ref "$1")
+        ;;
+      self | srd) target=self ;;
+      all | xray | hy2 | hysteria | singbox | sing-box | geo) target=$arg ;;
+      *) die "未知 update 参数：$arg（用法：${CLI_NAME} update [self|all|xray|hy2|singbox|geo] [--check] [--force] [--yes] [--cores-only]）" ;;
+    esac
+    shift
+  done
+  if [[ $target == self ]]; then
+    cmd_self_update ${self_args[@]+"${self_args[@]}"}
+    return $?
+  fi
   [[ $target == hysteria ]] && target=hy2
   [[ $target == sing-box ]] && target=singbox
 
-  local x_have x_want='' h_have h_want_tag='' h_want_ver='' s_have s_want=''
+  local x_have x_want='' h_have h_want_tag='' h_want_ver='' s_have s_want='' s_self_want=''
   x_have="$(xray_installed_version || true)"
   h_have="$(hy2_installed_version || true)"
   s_have="$(singbox_installed_version || true)"
 
+  if [[ $target == all ]] && (( ! cores_only )); then
+    if _resolve_self_update_ref; then
+      s_self_want="$SELF_TARGET_VER"
+    fi
+  fi
   if [[ $target == all || $target == xray ]]; then
     x_want="${XRAY_VERSION#v}"
     [[ -n $x_want ]] || x_want="$(xray_latest_version || true)"
@@ -120,6 +314,9 @@ cmd_update() {
 
   if (( check_only )); then
     section "组件版本检查（--check 仅检查不改动）"
+    if (( ! cores_only )) && [[ $target == all ]]; then
+      printf '  srd 工程  : 当前 v%-11s | 最新 %s\n' "$PROJECT_VERSION" "${s_self_want:+v$s_self_want}${s_self_want:-查询失败}"
+    fi
     printf '  Xray-core : 当前 %-12s | 最新 %s\n' "${x_have:-未安装}" "${x_want:-查询失败}"
     if [[ -x $HY2_BIN ]] || nodes_has_hy2; then
       printf '  Hysteria2 : 当前 %-12s | 最新 %s\n' "${h_have:-未安装}" "${h_want_ver:-查询失败}"
@@ -132,6 +329,22 @@ cmd_update() {
       printf '  sing-box  : 未启用\n'
     fi
     return 0
+  fi
+
+  if [[ $target == all ]] && (( ! cores_only )) && [[ -n $s_self_want ]]; then
+    if _version_is_newer "$PROJECT_VERSION" "$s_self_want"; then
+      if (( assume_yes )) || [[ ! -t 0 || ! -t 1 ]]; then
+        cmd_self_update --ref "$SELF_TARGET_REF" --yes
+        return $?
+      elif ask_yn "检测到新版 ${PROJECT_NAME} v${s_self_want}（当前 v${PROJECT_VERSION}），是否从 GitHub 拉取并覆盖安装（同步升级核心与配置）？[Y/n] " y; then
+        cmd_self_update --ref "$SELF_TARGET_REF"
+        return $?
+      else
+        log "已跳过 ${PROJECT_NAME} 工程自身升级，仅继续升级本地核心与规则库"
+      fi
+    else
+      ok "${PROJECT_NAME} v${PROJECT_VERSION} 已是最新"
+    fi
   fi
 
   section "安全热升级（目标：${target}）"
